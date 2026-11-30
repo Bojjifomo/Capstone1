@@ -106,6 +106,24 @@ for (const [label, pool, units] of [["USDG", a["usdg-pool"], 400], ["ETH", a["et
 
 }
 
+// ---- 3b. flip bid -> ask: the token as a token-only ladder ABOVE the price, minted by a real holder of it
+// (launch tokens keep balances where a state override cannot reach; a real holder already has them and
+// its ERC-20 approval to Permit2 from selling; only Permit2 -> PositionManager is overridden).
+if (a["ask-pool"] && a["ask-holder"]) {
+  const key = await poolKey(pr, a["ask-pool"]), s0 = await slot0(pr, a["ask-pool"]);
+  const q = quoteSide(key), token = q === 0 ? key.currency1 : key.currency0, tokenIsC0 = q === 1;
+  const holder = a["ask-holder"].toLowerCase();
+  const bal = BigInt(await callOv({ to: token, data: erc.encodeFunctionData("balanceOf", [holder]) }, {}));
+  const amt = bal / 2n;
+  const plan = planLadder(key, s0.tick, amt, tokenIsC0, { slices: 3, top: 0, bottom: 60 });
+  const above = tokenIsC0 ? plan.slices.every(x => x.tickLower > s0.tick) : plan.slices.every(x => x.tickUpper <= s0.tick);
+  check("ask plan: every slice on the token side (above the token price)", above && plan.slices.length === 3);
+  const pm = await permit2Slot(holder, token, POSITION_MANAGER);
+  const tx = openCalldata(key, plan, tokenIsC0, holder, deadline());
+  const r = await tryCall({ from: holder, to: POSITION_MANAGER, ...tx }, { [PERMIT2]: { stateDiff: { [pm.key]: pm.value } } });
+  check("ask ladder (flip bid -> ask) mints on chain from a real holder", r.ok, r.err || `${plan.slices.length} slices, ${amt} raw token`);
+}
+
 // ---- 4. selling a token through the router. A made-up wallet cannot hold most launch tokens by
 // state override (their transfer path keeps balances elsewhere), so this re-runs real recent sales
 // as their real sellers, with the calldata the executor builds and its own minOut (pool price - fee

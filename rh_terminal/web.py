@@ -29,7 +29,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import chain, filters, node, pools, portfolio, settings
+from . import chain, filters, flip, node, pools, portfolio, reentry, settings
 from .cli import DATA, append, env_report, load_config, load_env, make_index, notify, practice_mode
 
 STATIC = Path(__file__).resolve().parent / "web"
@@ -178,8 +178,11 @@ def portfolio_of(wallet: str, force: bool = False) -> dict:
         if hit and not force and time.time() - hit["t"] < PF_TTL:
             return hit["data"]
     cfg = Handler.cfg
-    pf = portfolio.portfolio(wallet, cfg, DATA, STATE["book"])
+    fl = flip_load()
+    pf = portfolio.portfolio(wallet, cfg, DATA, STATE["book"], sides=fl["positions"])
     pf["autoExit"] = auto_load()
+    pf["autoReentry"] = reentry_load()["pools"]
+    pf["flip"] = fl["pools"]
     pf["tpChoices"] = TP_CHOICES
     pf["autoExitCheckMin"] = cfg["web"]["autoExitCheckMin"]
     with _lock:
@@ -259,13 +262,13 @@ def _retry_sells(cfg: dict, wallet: str) -> None:
             notify(f"{'✅' if status == 'done' else '❌'} AUTO EXIT {a.get('symbol')}: {msg}")
 
 
-def auto_exit_once(cfg: dict, wallet: str) -> list[dict]:
+def auto_exit_once(cfg: dict, wallet: str, pf: dict | None = None) -> list[dict]:
     _retry_sells(cfg, wallet)
     with _auto_lock:
         armed = {k: v for k, v in auto_load().items() if v.get("status") == "armed"}
     if not armed:
         return []
-    pf = portfolio_of(wallet, force=True)
+    pf = pf or portfolio_of(wallet, force=True)
     lad = {r["pool"]: r for r in pf["rows"]}
     fired = []
     for pool, a in armed.items():
@@ -337,14 +340,241 @@ def _pool_loop(cfg: dict) -> None:
         time.sleep(max(1, float(cfg["web"].get("refreshMin", 2))) * 60)
 
 
+def auto_disarm(pool: str, why: str) -> None:
+    """A re-entry or flip opened a new ladder in this pool: the old TP target no longer fits it."""
+    with _auto_lock:
+        d = auto_load()
+        if d.get(pool, {}).get("status") == "armed":
+            d[pool].update(status="done", msg=f"auto exit dimatiin: {why}", firedAt=time.time())
+            _jsave("auto_exit.json", d)
+
+
+# ------------------------------------------------- auto re-entry (per pool: off / on) ----
+# data/auto_reentry.json: {"pools": {pool: {"symbol", "armedAt", "status": armed|firing|failed, "checks", "lastAt",
+#                          "msg"}}, "history": [{"pool", "symbol", "at", "ok", "msg"}]}
+def reentry_load() -> dict:
+    d = _jload("auto_reentry.json", {})
+    d.setdefault("pools", {})
+    d.setdefault("history", [])
+    return d
+
+
+def reentry_set(pool: str, symbol: str, on: bool) -> dict:
+    with _auto_lock:
+        d = reentry_load()
+        if on:
+            d["pools"][pool] = {"symbol": symbol, "armedAt": time.time(), "status": "armed", "checks": 0, "msg": "nyala"}
+        else:
+            d["pools"].pop(pool, None)
+        _jsave("auto_reentry.json", d)
+        return d
+
+
+def reentry_cfg(cfg: dict) -> dict:
+    return {**reentry.DEFAULTS, **(cfg.get("autoReentry") or {})}
+
+
+def entry_check(pool: str) -> list[str]:
+    """The pool's failed entry gates right now (the same ENTRY CHECK as the pool table)."""
+    rows = {r["pool"]: r for r in pool_rows().get("rows") or []}
+    if pool not in rows:
+        STATE["book"].add_pools([pool])
+        rows = {r["pool"]: r for r in pool_rows(force=True).get("rows") or []}
+    r = rows.get(pool)
+    return (r["verdict"].get("gatesFailed") or []) if r else ["pool belum kebaca di tabel"]
+
+
+def reentry_once(cfg: dict, wallet: str, pf: dict) -> list[dict]:
+    """Re-open the armed ladders the price ran out of, upwards (reentry.py decides)."""
+    with _auto_lock:
+        armed = {k: v for k, v in reentry_load()["pools"].items() if v.get("status") == "armed"}
+    if not armed:
+        return []
+    rc, now = reentry_cfg(cfg), time.time()
+    rows = {r["pool"]: r for r in pf["rows"]}
+    done = []
+    for pool, a in armed.items():
+        row = rows.get(pool)
+        with _auto_lock:
+            hist = [h for h in reentry_load()["history"] if h.get("pool") == pool and h.get("ok") and now - h.get("at", 0) < 86400]
+        dec = reentry.evaluate(now, row, a, rc, len(hist), None)
+        if dec.kind == "fire" and rc["respectEntryCheck"]:
+            try:
+                failed = entry_check(pool)
+            except Exception as exc:
+                failed = [f"entry check nggak kebaca ({str(exc)[:60]})"]
+            dec = reentry.evaluate(now, row, a, rc, len(hist), failed)
+        with _auto_lock:
+            d = reentry_load()
+            if pool not in d["pools"]:
+                continue
+            d["pools"][pool].update(checks=dec.checks, msg=dec.msg, checkedAt=now, **({"status": "firing"} if dec.kind == "fire" else {}))
+            _jsave("auto_reentry.json", d)
+        if dec.kind != "fire":
+            continue
+        pl = reentry.plan(row)
+        sym = row["symbol"]
+        notify(f"♻️ AUTO RE-ENTRY {sym}: {dec.msg} · {pl['slices']} slice sampai −{pl['bottom']:g}%")
+        args = ["--ids", ",".join(str(p["tokenId"]) for p in row["positions"]), "--maxloss", str(cfg["trade"]["maxLossPct"]),
+                "--reopen", "--slices", str(pl["slices"]), "--top", "0", "--bottom", str(pl["bottom"])]
+        if practice_mode():
+            args += ["--dry-run", "--owner", wallet]
+        res = node.run("reenter.mjs", args, timeout=900)
+        ok = bool(res.get("ok"))
+        if ok and res.get("dryRun"):
+            msg = f"simulasi (practice mode): {pl['slices']} slice sampai −{pl['bottom']:g}%"
+        elif ok:
+            msg = f"re-entry ✓ {pl['slices']} slice sampai −{pl['bottom']:g}%" + (f" · posisi #{', #'.join(res.get('positions') or [])}" if res.get("positions") else "")
+        else:
+            msg = f"{exit_summary(res)} · gagal di {res.get('step') or '?'}: {res.get('error') or 'gagal'}"
+        with _auto_lock:
+            d = reentry_load()
+            if pool in d["pools"]:
+                # stays armed after a success (it can follow the price up again); a failure turns it off
+                d["pools"][pool].update(status="armed" if ok else "failed", lastAt=now, checks=0, msg=msg[:220])
+            d["history"] = d["history"][-199:] + [{"pool": pool, "symbol": sym, "at": now, "ok": ok, "msg": msg[:220],
+                                                   "practice": bool(res.get("dryRun"))}]
+            _jsave("auto_reentry.json", d)
+        if ok and not res.get("dryRun"):
+            auto_disarm(pool, "auto re-entry buka ladder baru")
+        append("closes.jsonl", {"ts": _now_iso(), "source": "auto-reentry", "pool": pool, "symbol": sym,
+                                "ids": [p["tokenId"] for p in row["positions"]], "rule": "reentry above ladder",
+                                **{k: res.get(k) for k in ("ok", "error", "step", "positions", "practice")}})
+        notify(f"{'✅' if ok else '❌'} AUTO RE-ENTRY {sym}: {msg}")
+        done.append({"pool": pool, "ok": ok, "msg": msg})
+    return done
+
+
+# ------------------------------------------------- flip (per pool: off / alert / auto) ----
+# data/flip.json: {"pools": {pool: {"mode", "symbol", "armedAt", "crossedSince", "checks", "notified", "msg"}},
+#                  "positions": {tokenId: {"pool", "side": "ask", "depositUsd"}}, "history": [...]}
+def flip_load() -> dict:
+    return flip.load(DATA / "flip.json")
+
+
+def flip_set(pool: str, symbol: str, mode: str) -> dict:
+    with _auto_lock:
+        d = flip_load()
+        if mode == "off":
+            d["pools"].pop(pool, None)
+        else:
+            d["pools"][pool] = {"mode": mode, "symbol": symbol, "armedAt": time.time(), "msg": "nyala"}
+        _jsave("flip.json", d)
+        return d
+
+
+def flip_cfg(cfg: dict) -> dict:
+    return {**flip.DEFAULTS, **(cfg.get("flip") or {})}
+
+
+def flip_run(cfg: dict, wallet: str, row: dict, to: str, source: str = "auto", force: bool = False) -> dict:
+    """bid -> ask: flip.mjs (the token as a token-only ladder above the price).
+    ask -> bid: a re-entry (close, sell what token is left, USDG ladder below the price, same depth)."""
+    ids = [str(p["tokenId"]) for p in row["positions"]]
+    depth = reentry.depth_pct(row["tickLower"], row["tickUpper"])
+    if to == "ask":
+        args = ["--ids", ",".join(ids), "--slices", str(len(ids)), "--bottom", str(depth)] + (["--force"] if force else [])
+        script = "flip.mjs"
+    else:
+        args = ["--ids", ",".join(ids), "--maxloss", str(cfg["trade"]["maxLossPct"]), "--reopen",
+                "--slices", str(len(ids)), "--top", "0", "--bottom", str(depth)]
+        script = "reenter.mjs"
+    if practice_mode():
+        args += ["--dry-run", "--owner", wallet]
+    res = node.run(script, args, timeout=900)
+    ok, now, sym = bool(res.get("ok")), time.time(), row["symbol"]
+    new = res.get("positions") or []
+    with _auto_lock:
+        d = flip_load()
+        if ok and not res.get("dryRun"):
+            for i in ids:
+                d["positions"].pop(i, None)
+            if to == "ask" and new:
+                # what went in at the flip, split like the ladder (1:2:...:n), so PnL starts from here
+                total = (row.get("valueUsd") or 0) + (row.get("feesUsd") or 0)
+                w = sum(range(1, len(new) + 1))
+                for n, pid in enumerate(new, 1):
+                    d["positions"][str(pid)] = {"pool": row["pool"], "side": "ask", "depositUsd": total * n / w, "at": now}
+        if ok and res.get("dryRun"):
+            msg = f"simulasi (practice mode): {row['side']} → {to}"
+        elif ok:
+            msg = f"{row['side']} → {to} ✓" + (f" · posisi #{', #'.join(new)}" if new else "")
+        elif res.get("notReady"):
+            msg = res.get("error") or "belum ketembus di chain"
+        else:
+            msg = f"{exit_summary(res)} · gagal di {res.get('step') or '?'}: {res.get('error') or 'gagal'}"
+        if row["pool"] in d["pools"]:
+            d["pools"][row["pool"]].update(msg=msg[:220], **({"errorAt": now} if not ok and not res.get("notReady") else {}),
+                                           **({"done": True} if ok else {}))
+        if not res.get("notReady"):
+            d["history"] = d["history"][-199:] + [{"pool": row["pool"], "symbol": sym, "at": now, "to": to, "ok": ok,
+                                                   "msg": msg[:220], "source": source, "practice": bool(res.get("dryRun"))}]
+        _jsave("flip.json", d)
+    if not res.get("notReady"):
+        append("flips.jsonl", {"ts": _now_iso(), "source": source, "pool": row["pool"], "symbol": sym, "ids": ids, "to": to,
+                               **{k: res.get(k) for k in ("ok", "error", "step", "positions", "practice")}})
+        notify(f"{'🔁' if ok else '❌'} FLIP {sym}: {msg}")
+    if ok and not res.get("dryRun"):
+        auto_disarm(row["pool"], f"ladder di-flip ke {to}")
+    with _lock:
+        _cache.pop(("pf", wallet.lower()), None)
+    return {**res, "msg": msg}
+
+
+def flip_once(cfg: dict, wallet: str, pf: dict) -> list[dict]:
+    """Update every armed pool's flip state; flip the due ones (auto) or send one alert (alert)."""
+    with _auto_lock:
+        armed = dict(flip_load()["pools"])
+    if not armed:
+        return []
+    fc, now = flip_cfg(cfg), time.time()
+    rows = {r["pool"]: r for r in pf["rows"]}
+    due = []
+    with _auto_lock:
+        d = flip_load()
+        for pool, st in d["pools"].items():
+            row = rows.get(pool)
+            if not row:
+                st["msg"] = "nggak ada posisi di pool ini"
+                continue
+            dec = flip.evaluate(now, row, st, fc, flip.flips_24h(d, pool, now))
+            if dec.kind == "wait":
+                st.pop("done", None)
+                st.pop("errorAt", None)
+            stale = flip.check_stale_ask(now, row, st, fc)
+            if stale and stale["notify"]:
+                notify(f"🧊 {row['symbol']}: {stale['msg']}")
+            st["msg"] = dec.msg if not st.get("done") else st.get("msg", dec.msg)
+            st["ready"] = dec.kind == "flip"
+            st["to"] = dec.to
+            if dec.kind != "flip" or st.get("done"):
+                continue
+            if st["mode"] == "auto":
+                if now - float(st.get("errorAt") or 0) >= 600:      # a failed flip waits 10 min
+                    due.append((row, dec))
+            elif not st.get("notified"):
+                st["notified"] = True
+                notify(f"🔁 FLIP SIAP {row['symbol']}: {dec.msg}. Tekan Flip di Portfolio RH Terminal.")
+        _jsave("flip.json", d)
+    out = []
+    for row, dec in due:
+        res = flip_run(cfg, wallet, row, dec.to, source="auto")
+        out.append({"pool": row["pool"], "to": dec.to, "ok": bool(res.get("ok"))})
+    return out
+
+
 def _auto_loop(cfg: dict) -> None:
     while True:
         try:
             tw = node.trade_wallet()
-            if tw.get("ok") and auto_load():
-                auto_exit_once(cfg, tw["address"])
+            if tw.get("ok") and (auto_load() or reentry_load()["pools"] or flip_load()["pools"]):
+                pf = portfolio_of(tw["address"], force=True)      # one chain read per check for all three
+                acted = {x["pool"] for x in auto_exit_once(cfg, tw["address"], pf)}
+                left = lambda: {**pf, "rows": [r for r in pf["rows"] if r["pool"] not in acted]}   # one action per pool per check
+                acted |= {x["pool"] for x in reentry_once(cfg, tw["address"], left())}
+                flip_once(cfg, tw["address"], left())
         except Exception as exc:
-            print(f"[auto-exit] {exc}", file=sys.stderr, flush=True)
+            print(f"[auto] {exc}", file=sys.stderr, flush=True)
         time.sleep(max(1, float(cfg["web"].get("autoExitCheckMin", 2))) * 60)
 
 
@@ -574,6 +804,22 @@ class Handler(BaseHTTPRequestHandler):
                 if pct is not None and not 0.5 <= pct <= 500:
                     return self._json({"ok": False, "error": "target 0.5–500%"}, 400)
                 return self._json({"ok": True, "autoExit": auto_set(str(body["pool"]), str(body.get("symbol") or ""), pct)})
+            if self.path == "/api/autoreentry":
+                return self._json({"ok": True, "autoReentry": reentry_set(str(body["pool"]), str(body.get("symbol") or ""),
+                                                                          bool(body.get("on")))["pools"]})
+            if self.path == "/api/flip":
+                mode = str(body.get("mode") or "off")
+                if mode not in flip.MODES:
+                    return self._json({"ok": False, "error": f"mode: {flip.MODES}"}, 400)
+                return self._json({"ok": True, "flip": flip_set(str(body["pool"]), str(body.get("symbol") or ""), mode)["pools"]})
+            if self.path == "/api/trade/flip":
+                to = str(body.get("to") or "")
+                if to not in ("ask", "bid"):
+                    return self._json({"ok": False, "error": "to: ask | bid"}, 400)
+                row = next((x for x in portfolio_of(wallet, force=True)["rows"] if x["pool"] == str(body["pool"])), None)
+                if not row:
+                    return self._json({"ok": False, "error": "ladder di pool ini nggak ketemu di wallet trading"}, 400)
+                return self._json(flip_run(cfg, wallet, row, to, source="manual", force=bool(body.get("force"))))
             if self.path == "/api/trade/open":
                 pos = cfg["position"]
                 usd = float(body["usd"])

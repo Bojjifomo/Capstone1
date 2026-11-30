@@ -537,9 +537,51 @@ function autoExitCell(p) {
   if (a && a.status === "armed") st = `<span class="tp on">🎯 nyala · close+swap di +${a.pct}%${p.pnlPct != null ? ` (kurang ${(a.pct - p.pnlPct).toFixed(2)}%)` : ""}</span>`;
   else if (a && a.status === "firing") st = `<span class="tp warn">⏳ lagi close + swap…</span>`;
   else if (a && a.status === "selling") st = `<span class="tp warn">🔁 ${esc(a.msg || "token belum kejual, dicoba lagi tiap cek")}</span>`;
-  else if (a && a.status === "done") st = `<span class="tp pos">✓ auto exit: ${esc(a.msg || "")}</span>`;
+  else if (a && a.status === "done" && !(p.mintedAt && (a.firedAt || a.checkedAt || a.armedAt || 0) < p.mintedAt)) st = `<span class="tp pos">✓ auto exit: ${esc(a.msg || "")}</span>`;
   else if (a && a.status === "failed") st = `<span class="tp neg">✗ auto exit gagal: ${esc(a.msg || "")}</span>`;
   return `<div class="tpbox"><select class="tpsel" data-tp="${p.pool}" data-sym="${esc(p.symbol)}" title="Close semua slice + jual token saat PnL ladder ≥ target. Dicek server tiap ${state.pf.autoExitCheckMin || 2} menit selama RH Terminal jalan.">${opts}</select>${st}</div>`;
+}
+function reentryCell(p) {
+  const a = (state.pf.autoReentry || {})[p.pool];
+  const on = a && (a.status === "armed" || a.status === "firing");
+  let st = "";
+  if (a && a.status === "firing") st = `<span class="tp warn">⏳ lagi re-entry…</span>`;
+  else if (a && a.status === "failed") st = `<span class="tp neg">✗ auto re-entry mati: ${esc(a.msg || "")}</span>`;
+  else if (on) st = `<span class="tp on">♻️ ${esc(a.msg || "nyala")}</span>`;
+  return `<div class="tpbox"><select class="tpsel" data-re="${p.pool}" data-sym="${esc(p.symbol)}" title="Harga naik ≥ +5% di atas ladder (ladder 100% USDG) dan bertahan 2x cek: close + buka ladder yang sama di harga sekarang. Nunggu entry check lolos, maks 6x / 24 jam, jeda 30 menit.">
+    <option value="0" ${on ? "" : "selected"}>auto re-entry: off</option><option value="1" ${on ? "selected" : ""}>auto re-entry: on</option></select>${st}</div>`;
+}
+function flipCell(p) {
+  const f = (state.pf.flip || {})[p.pool], mode = f ? f.mode : "off";
+  const opts = ["off", "alert", "auto"].map(m => `<option value="${m}" ${m === mode ? "selected" : ""}>flip: ${m}</option>`).join("");
+  const crossed = (p.side === "bid" && p.state === "below") || (p.side === "ask" && p.state === "above");
+  const to = p.side === "ask" ? "bid" : "ask";
+  const go = crossed ? `<button class="btn go" data-flipgo="${p.pool}" data-to="${to}" title="${to === "ask" ? "Close ladder, pasang tokennya jadi ladder token-only DI ATAS harga (kejual sendiri pas harga balik naik)" : "Close ask, pasang USDG jadi ladder di bawah harga lagi"}">Flip → ${to}</button>` : "";
+  const st = f ? `<span class="tp ${f.ready ? "warn" : "on"}">🔁 ${esc(f.msg || "")}</span>` : "";
+  return `<div class="tpbox"><select class="tpsel" data-flipmode="${p.pool}" data-sym="${esc(p.symbol)}" title="bid (USDG di bawah harga) ketembus ke bawah → jadi ask (token di atas harga). ask ketembus ke atas → balik jadi bid. alert = Telegram doang, auto = jalan sendiri. Konfirmasi 4 menit + 2 cek, maks 8 flip / 24 jam.">${opts}</select>${st}${go}</div>`;
+}
+const autoCells = p => autoExitCell(p) + reentryCell(p) + flipCell(p);
+async function setReentry(sel) {
+  const on = sel.value === "1";
+  if (!guard()) { renderPortfolio(); return; }
+  if (on && !confirm(`Nyalain AUTO RE-ENTRY ${sel.dataset.sym}?\n\nKalau harga naik ≥ +5% di atas ladder (ladder udah 100% USDG) dan bertahan 2x cek, server close ladder terus buka lagi bentuk yang sama di harga sekarang, pakai key di .env, tanpa nanya.\nNunggu entry check pool lolos. Maks 6x / 24 jam, jeda 30 menit. Auto exit (TP) ladder ini dimatiin tiap re-entry.`)) { renderPortfolio(); return; }
+  try {
+    const r = await trade.call("/api/autoreentry", { pool: sel.dataset.re, symbol: sel.dataset.sym, on });
+    state.pf.autoReentry = r.autoReentry;
+    toast(on ? `♻️ Auto re-entry ${sel.dataset.sym} nyala` : `Auto re-entry ${sel.dataset.sym} mati`);
+  } catch (e) { alert("Gagal: " + e.message); }
+  renderPortfolio();
+}
+async function setFlipMode(sel) {
+  const mode = sel.value;
+  if (!guard()) { renderPortfolio(); return; }
+  if (mode === "auto" && !confirm(`FLIP AUTO ${sel.dataset.sym}?\n\nKalau harga turun nembus SELURUH ladder (jadi token semua) dan bertahan 4 menit + 2 cek, server close ladder dan pasang tokennya jadi ladder token-only DI ATAS harga (tokennya nggak dijual market, kejual sendiri pas harga balik naik).\nKalau ask itu ketembus ke atas (jadi USDG), balik dipasang di bawah harga.\nPakai key di .env, tanpa nanya. Maks 8 flip / 24 jam.`)) { renderPortfolio(); return; }
+  try {
+    const r = await trade.call("/api/flip", { pool: sel.dataset.flipmode, symbol: sel.dataset.sym, mode });
+    state.pf.flip = r.flip;
+    toast(`🔁 Flip ${sel.dataset.sym}: ${mode}`);
+  } catch (e) { alert("Gagal: " + e.message); }
+  renderPortfolio();
 }
 async function setAutoExit(sel) {
   const pct = +sel.value;
@@ -596,7 +638,7 @@ function renderPortfolio() {
       : alerts.length ? `<span class="badge CAREFUL">ALERT</span> <span class="warn">${esc(alerts.join(" · "))}</span>`
       : `<span class="badge OPEN">OK</span> <span class="muted">${p.state === "in" ? "in range, dapet fee" : p.state === "above" ? "nunggu harga turun ke ladder" : p.state === "gap" ? "di celah slice" : ""}</span>`;
     const pg = pingOf(p.pool);
-    const head = `${esc(p.symbol)}${qchip(p)}${pg ? `<span class="rank">📡#${pg.rank}</span>` : ""}`;
+    const head = `${esc(p.symbol)}${qchip(p)}${p.side === "ask" ? `<span class="qchip ask" title="Ladder token-only di atas harga, hasil flip: kejual pas harga naik">ASK</span>` : ""}${pg ? `<span class="rank">📡#${pg.rank}</span>` : ""}`;
     const sub = `${p.posCount} slice · ${p.inRangeCount} in range · ${age(p.heldHours)} · fee ${p.lpFeePct}%`;
     const pnl = `<span class="big ${cls(p.pnlUsd)}">${p.pnlUsd > 0 ? "+" : ""}${mU(p.pnlUsd)}</span><span class="sub"><span class="${cls(p.pnlPct)}">${fmtPct(p.pnlPct, 2, true)}</span> · ${mAlt(p.pnlUsd)}</span>
       <span class="sub">nilai ${mU(p.valueUsd)} · fee <span class="pos">${mU(p.feesUsd)}</span>${p.feePctDay != null ? ` (${fmtPct(p.feePctDay, 2)}/hr)` : ""} · deposit ${mU(p.depositUsd)}</span>`;
@@ -607,9 +649,9 @@ function renderPortfolio() {
     cards.push(`<div class="lcard"><div class="lc1"><div><b class="psym">${head}</b><div class="sub">${sub}</div></div>
       <div class="r"><div class="pnlbig ${cls(p.pnlUsd)}">${p.pnlUsd > 0 ? "+" : ""}${mU(p.pnlUsd)}</div><div class="sub"><span class="${cls(p.pnlPct)}">${fmtPct(p.pnlPct, 2, true)}</span></div></div></div>
       <div class="lc2"><span><small>nilai</small>${mU(p.valueUsd)}</span><span><small>fee</small>${mU(p.feesUsd)}</span><span><small>deposit</small>${mU(p.depositUsd)}</span><span><small>mcap</small>${mU(p.mcapUsd)}</span></div>
-      ${rangeStrip(p)}<div class="lc3">${status}</div><div class="lbtns">${btns}</div>${autoExitCell(p)}</div>`);
+      ${rangeStrip(p)}<div class="lc3">${status}</div><div class="lbtns">${btns}</div>${autoCells(p)}</div>`);
     return `<tr><td><span class="sym">${head}</span><span class="sub">${sub}</span></td><td class="r">${pnl}</td><td>${rangeStrip(p)}</td><td>${status}</td>
-      <td>${btns}${autoExitCell(p)}<a href="https://dexscreener.com/robinhood/${p.pool}" target="_blank" rel="noopener">dex ↗</a></td></tr>`;
+      <td>${btns}${autoCells(p)}<a href="https://dexscreener.com/robinhood/${p.pool}" target="_blank" rel="noopener">dex ↗</a></td></tr>`;
   }).join("");
   $("#pfCards").innerHTML = cards.join("");
   const seen = store.get("seenAlerts", {});
@@ -789,19 +831,30 @@ $("#keyBtn").onclick = async () => {
     + "\n\nDi rh_terminal/.env (satu baris, tanpa spasi, tanpa kutip):\nRH_PRIVATE_KEY=<64 hex>\n\nAtau isi PRIVATE_KEY di RH Secrets (Scriptable, iCloud): kebaca otomatis.\nSave, lalu klik chip ini lagi. Di Terminal: python3 -m rh_terminal doctor");
 };
 const onPfClick = e => {
-  const b = e.target.closest("[data-close],[data-claim],[data-swap],[data-reenter]");
+  const b = e.target.closest("[data-close],[data-claim],[data-swap],[data-reenter],[data-flipgo]");
   if (!b || !state.pf) return;
-  const pool = b.dataset.close || b.dataset.claim || b.dataset.swap || b.dataset.reenter;
+  const pool = b.dataset.close || b.dataset.claim || b.dataset.swap || b.dataset.reenter || b.dataset.flipgo;
   const p = state.pf.rows.find(x => x.pool === pool);
   if (!p) return;
   if (b.dataset.close) return closeLadder(p, b);
   if (b.dataset.claim) return claimLadder(p, b);
+  if (b.dataset.flipgo) return act(p, b, "/api/trade/flip", { pool: p.pool, to: b.dataset.to },
+    b.dataset.to === "ask" ? `FLIP ${p.symbol} → ASK\nClose ${p.posCount} slice, terus token yang keluar dipasang jadi ladder token-only DI ATAS harga (${p.posCount} slice, kedalaman sama). Tokennya nggak dijual di market.\n\nLanjut?`
+      : `FLIP ${p.symbol} → BID\nClose ask, jual sisa token (kalau ada), pasang USDG jadi ladder di bawah harga (${p.posCount} slice, kedalaman sama).\n\nLanjut?`,
+    s => s.msg || "flipped");
   return swapLadder(p, b, !!b.dataset.reenter);
 };
 $("#positions tbody").addEventListener("click", onPfClick);
 $("#pfCards").addEventListener("click", onPfClick);
-$("#positions tbody").addEventListener("change", e => { const s = e.target.closest("[data-tp]"); if (s) setAutoExit(s); });
-$("#pfCards").addEventListener("change", e => { const s = e.target.closest("[data-tp]"); if (s) setAutoExit(s); });
+const onPfChange = e => {
+  const s = e.target.closest("[data-tp],[data-re],[data-flipmode]");
+  if (!s) return;
+  if (s.dataset.tp) return setAutoExit(s);
+  if (s.dataset.re) return setReentry(s);
+  return setFlipMode(s);
+};
+$("#positions tbody").addEventListener("change", onPfChange);
+$("#pfCards").addEventListener("change", onPfChange);
 $("#cleanupBtn").onclick = () => cleanupWallet($("#cleanupBtn"));
 $("#cleanupBtn2").onclick = () => cleanupWallet($("#cleanupBtn2"));
 $("#loadWallet").onclick = () => loadPortfolio(true);

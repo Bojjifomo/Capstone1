@@ -209,6 +209,8 @@ def exit_events(lad: dict, cfg: dict) -> list[dict]:
     if x.get("alertAtPnlPct") is not None and pnl is not None and pnl <= x["alertAtPnlPct"]:
         ev.append({"kind": "alert", "rule": "pnl", "msg": f"PnL {pnl:+.1f}% ≤ {x['alertAtPnlPct']}%"})
     rp = lad.get("rangePct")
+    if lad.get("side") == "ask":              # token above the price: holding token under it is the plan
+        rp = None
     if x.get("alertBottomThirdOfRange") and rp is not None and 0 <= rp < 100 / 3 and lad["inRangeCount"]:
         ev.append({"kind": "alert", "rule": "bottomThird", "msg": f"harga di 1/3 bawah range ({rp:.0f}%)"})
     if x.get("alertFullyConverted") and rp is not None and rp < 0:
@@ -221,7 +223,10 @@ def exit_events(lad: dict, cfg: dict) -> list[dict]:
 
 
 # ------------------------------------------------------------ build ----
-def portfolio(wallet: str, cfg: dict, data: Path, book) -> dict:
+def portfolio(wallet: str, cfg: dict, data: Path, book, sides: dict | None = None) -> dict:
+    """sides: {tokenId (str): {"side": "ask", "depositUsd"}} for positions a flip opened (token above the
+    price): their deposit is what went in at the flip, not a USDG amount read from the liquidity."""
+    sides = sides or {}
     now = time.time()
     with _lock:
         ids, mint_blocks, note = position_ids(data, wallet)
@@ -255,7 +260,11 @@ def portfolio(wallet: str, cfg: dict, data: Path, book) -> dict:
         f0, f1 = fees.get(p["tokenId"], (0, 0))
         fq, ft = (f0, f1) if q == 0 else (f1, f0)
         to_usd = lambda rq, rt: ((rq / 10 ** dq) + (rt / 10 ** dt) * (tok_q or 0)) * qusd if qusd else None
-        dep = single_sided_quote(p["liquidity"], p["tickLower"], p["tickUpper"], q) / 10 ** dq * qusd if qusd else None
+        sd = sides.get(str(p["tokenId"])) or {}
+        if sd.get("side") == "ask":
+            dep = sd.get("depositUsd")
+        else:
+            dep = single_sided_quote(p["liquidity"], p["tickLower"], p["tickUpper"], q) / 10 ** dq * qusd if qusd else None
         in_range = p["tickLower"] <= sl["tick"] < p["tickUpper"]
         g = ladders.setdefault(p["pool"], {
             "pool": p["pool"], "key": k, "token": taddr, "quote": qaddr, "quoteSymbol": chain.QUOTE_SYMBOL.get(qaddr, "?"),
@@ -268,7 +277,8 @@ def portfolio(wallet: str, cfg: dict, data: Path, book) -> dict:
         mt = times.get(mint_blocks.get(p["tokenId"]) or 0)
         g["positions"].append({"tokenId": p["tokenId"], "tickLower": p["tickLower"], "tickUpper": p["tickUpper"],
                                "liquidity": str(p["liquidity"]), "inRange": in_range, "mintedAt": mt,
-                               "valueUsd": to_usd(aq, at), "feesUsd": to_usd(fq, ft), "depositUsd": dep})
+                               "valueUsd": to_usd(aq, at), "feesUsd": to_usd(fq, ft), "depositUsd": dep,
+                               "side": sd.get("side") or "bid"})
         for f, v in (("valueUsd", to_usd(aq, at)), ("feesUsd", to_usd(fq, ft)), ("depositUsd", dep)):
             if v is not None and g[f] is not None:
                 g[f] += v
@@ -288,6 +298,7 @@ def portfolio(wallet: str, cfg: dict, data: Path, book) -> dict:
         f = (g["tick"] - lo) / (hi - lo) if hi > lo else None
         if f is not None and g["flip"]:
             f = 1 - f
+        g["side"] = "ask" if all(x["side"] == "ask" for x in g["positions"]) else "bid"
         g.update(tickLower=lo, tickUpper=hi, posCount=len(g["positions"]),
                  rangePct=f * 100 if f is not None else None,
                  pnlUsd=(g["valueUsd"] + g["feesUsd"] - g["depositUsd"]) if None not in (g["valueUsd"], g["feesUsd"], g["depositUsd"]) else None)

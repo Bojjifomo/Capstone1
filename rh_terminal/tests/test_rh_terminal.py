@@ -367,3 +367,144 @@ class PingBlast(unittest.TestCase):
         txt = web.blast_text({"rows": [r], "ping": {"rows": [{"pool": "0xpool", "symbol": "GAGE"}], "filter": "f"}})
         self.assertIn("1. GAGE", txt)
         self.assertIn("dexscreener.com/robinhood/0xpool", txt)
+
+
+def lad(**kw):
+    """A portfolio row (one ladder) as portfolio.portfolio() builds it."""
+    r = {"pool": "0xpool", "symbol": "VRAX", "side": "bid", "state": "above", "posCount": 3,
+         "positions": [{"tokenId": 1}, {"tokenId": 2}, {"tokenId": 3}], "tickLower": -100000, "tickUpper": -90000,
+         "mcapUsd": 2_200_000, "capHi": 2_000_000, "capLo": 800_000, "valueUsd": 300.0, "feesUsd": 3.0}
+    r.update(kw)
+    return r
+
+
+class AutoReentry(unittest.TestCase):
+    def ev(self, row, st=None, fired=0, failed=None):
+        from rh_terminal import reentry
+        return reentry.evaluate(1_000_000, row, st or {}, {}, fired, failed)
+
+    def test_waits_inside_or_below(self):
+        self.assertEqual(self.ev(lad(state="in")).kind, "wait")
+        self.assertEqual(self.ev(lad(state="below")).kind, "wait")
+
+    def test_needs_five_percent_over_and_two_checks(self):
+        self.assertEqual(self.ev(lad(mcapUsd=2_060_000)).kind, "wait")       # +3%
+        d = self.ev(lad())                                                     # +10%, first check
+        self.assertEqual((d.kind, d.checks), ("wait", 1))
+        self.assertEqual(self.ev(lad(), {"checks": 1}).kind, "fire")
+
+    def test_cooldown_limit_and_entry_check(self):
+        self.assertEqual(self.ev(lad(), {"checks": 1, "lastAt": 1_000_000 - 600}).kind, "wait")
+        self.assertEqual(self.ev(lad(), {"checks": 1}, fired=6).kind, "wait")
+        d = self.ev(lad(), {"checks": 1}, failed=["tvl: $900 < $2,000"])
+        self.assertEqual(d.kind, "wait")
+        self.assertIn("entry check", d.msg)
+
+    def test_ask_ladder_is_not_reentered(self):
+        self.assertEqual(self.ev(lad(side="ask"), {"checks": 1}).kind, "wait")
+
+    def test_plan_keeps_slices_and_depth(self):
+        from rh_terminal import reentry
+        pl = reentry.plan(lad())
+        self.assertEqual(pl["slices"], 3)
+        self.assertAlmostEqual(pl["bottom"], (1 - 1.0001 ** -10000) * 100, places=0)   # ~63%
+
+
+class Flip(unittest.TestCase):
+    def ev(self, row, st, now, n24=0):
+        from rh_terminal import flip
+        return flip.evaluate(now, row, st, {}, n24)
+
+    def test_bid_flips_to_ask_after_confirm(self):
+        st = {}
+        self.assertEqual(self.ev(lad(state="in"), st, 0).kind, "wait")
+        self.assertEqual(self.ev(lad(state="below"), st, 0).kind, "confirming")
+        self.assertEqual(self.ev(lad(state="below"), st, 60).kind, "confirming")     # 2 checks, 1 min
+        d = self.ev(lad(state="below"), st, 300)
+        self.assertEqual((d.kind, d.to), ("flip", "ask"))
+
+    def test_wick_resets(self):
+        st = {}
+        self.ev(lad(state="below"), st, 0)
+        self.ev(lad(state="in"), st, 100)
+        self.assertEqual(self.ev(lad(state="below"), st, 400).kind, "confirming")
+
+    def test_ask_flips_back_when_price_runs_over(self):
+        st = {"crossedSince": 0, "checks": 5}
+        d = self.ev(lad(side="ask", state="above"), st, 600)
+        self.assertEqual((d.kind, d.to), ("flip", "bid"))
+        self.assertEqual(self.ev(lad(side="ask", state="below"), {}, 600).kind, "wait")
+
+    def test_daily_limit(self):
+        st = {"crossedSince": 0, "checks": 5}
+        self.assertEqual(self.ev(lad(state="below"), st, 600, n24=8).kind, "limit")
+
+    def test_stale_ask_alerts_once(self):
+        from rh_terminal import flip
+        st = {}
+        self.assertIsNone(flip.check_stale_ask(0, lad(side="ask", state="below"), st, {}))
+        a = flip.check_stale_ask(13 * 3600, lad(side="ask", state="below"), st, {})
+        self.assertTrue(a["notify"])
+        self.assertFalse(flip.check_stale_ask(14 * 3600, lad(side="ask", state="below"), st, {})["notify"])
+
+
+class AutoLoopWiring(unittest.TestCase):
+    """reentry_once / flip_once with node.run faked: what they send, what they record."""
+    def setUp(self):
+        from rh_terminal import web
+        self.web = web
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sent = []
+        self.p = [mock.patch.object(web, "DATA", Path(self.tmp.name)), mock.patch.object(web, "notify", lambda *a: None),
+                  mock.patch.object(web, "practice_mode", lambda: False), mock.patch.object(web, "entry_check", lambda pool: []),
+                  mock.patch.object(web.node, "run", self.fake)]
+        for x in self.p:
+            x.start()
+        self.cfg = {"trade": {"maxLossPct": 5}}
+
+    def tearDown(self):
+        for x in self.p:
+            x.stop()
+        self.tmp.cleanup()
+
+    def fake(self, script, args, timeout=0):
+        self.sent.append((script, args))
+        return {"ok": True, "positions": ["11", "12", "13"], "steps": [{"step": "close", "hash": "0x1"}]}
+
+    def test_reentry_fires_with_same_shape_and_stays_armed(self):
+        w = self.web
+        w.reentry_set("0xpool", "VRAX", True)
+        w.auto_set("0xpool", "VRAX", 5)
+        pf = {"rows": [lad()]}
+        w.reentry_once(self.cfg, "0xw", pf)                     # first check: confirming
+        self.assertEqual(self.sent, [])
+        w.reentry_once(self.cfg, "0xw", pf)
+        script, args = self.sent[0]
+        self.assertEqual(script, "reenter.mjs")
+        self.assertIn("--reopen", args)
+        self.assertEqual(args[args.index("--ids") + 1], "1,2,3")
+        self.assertEqual(args[args.index("--slices") + 1], "3")
+        self.assertEqual(w.reentry_load()["pools"]["0xpool"]["status"], "armed")
+        self.assertEqual(w.auto_load()["0xpool"]["status"], "done")    # TP target no longer fits the new ladder
+
+    def test_flip_auto_bid_to_ask_records_ask_positions(self):
+        w = self.web
+        w.flip_set("0xpool", "VRAX", "auto")
+        w.flip_once(self.cfg, "0xw", {"rows": [lad(state="below")]})     # first sight: confirming, nothing sent
+        self.assertEqual(self.sent, [])
+        d = w.flip_load(); d["pools"]["0xpool"].update(crossedSince=1); w._jsave("flip.json", d)   # held long enough
+        w.flip_once(self.cfg, "0xw", {"rows": [lad(state="below")]})
+        script, args = self.sent[0]
+        self.assertEqual(script, "flip.mjs")
+        pos = w.flip_load()["positions"]
+        self.assertEqual(set(pos), {"11", "12", "13"})
+        self.assertTrue(all(v["side"] == "ask" for v in pos.values()))
+        self.assertAlmostEqual(sum(v["depositUsd"] for v in pos.values()), 303.0)
+
+    def test_flip_alert_mode_sends_nothing(self):
+        w = self.web
+        w.flip_set("0xpool", "VRAX", "alert")
+        d = w.flip_load(); d["pools"]["0xpool"].update(crossedSince=1, checks=5); w._jsave("flip.json", d)
+        w.flip_once(self.cfg, "0xw", {"rows": [lad(state="below")]})
+        self.assertEqual(self.sent, [])
+        self.assertTrue(w.flip_load()["pools"]["0xpool"]["ready"])
