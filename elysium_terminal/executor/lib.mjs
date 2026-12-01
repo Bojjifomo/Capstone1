@@ -525,7 +525,7 @@ export async function sendTx(signer, { to, data, value = 0n, label = "tx" }, { d
       throw new Error(`${label}: would revert, not sent (${String(e.shortMessage || e.reason || e.message).slice(0, 180)})`);
     }
   }
-  if (dryRun) { progress(`${label}: simulasi lolos (practice, nggak dikirim)`); return { label, simulated: true }; }
+  if (dryRun) { progress(`${label}: simulasi lolos (practice, nggak dikirim)`, { ok: true }); return { label, simulated: true }; }
   const gas = (await provider.estimateGas({ from: sender, to, data, value })) * 13n / 10n;
   const who = sender.toLowerCase();
   const t0 = Date.now();
@@ -535,8 +535,9 @@ export async function sendTx(signer, { to, data, value = 0n, label = "tx" }, { d
   _nextNonce[who] = nonce + 1;
   progress(`${label}: terkirim, nunggu masuk block`, { hash: tx.hash });
   const rc = await tx.wait(1, 180_000);
-  if (!rc || rc.status !== 1) { progress(`${label}: revert di chain`, { hash: tx.hash }); throw new Error(`${label}: reverted on chain ${tx.hash}`); }
-  progress(`${label}: masuk (${((Date.now() - t0) / 1000).toFixed(1)}s)`, { hash: tx.hash });
+  if (!rc || rc.status !== 1) { progress(`${label}: revert di chain`, { hash: tx.hash, ok: false }); throw new Error(`${label}: reverted on chain ${tx.hash}`); }
+  const feeWei = rc.gasUsed * (rc.gasPrice || 0n);
+  progress(`${label}: masuk ${((Date.now() - t0) / 1000).toFixed(1)}s · fee ${Number(ethers.formatEther(feeWei)).toPrecision(2)} HYPE`, { hash: tx.hash, ok: true });
   return { label, hash: tx.hash, gasUsed: rc.gasUsed, fee: rc.gasUsed * (rc.gasPrice || 0n), logs: rc.logs, block: rc.blockNumber };
 }
 

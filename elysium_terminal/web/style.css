@@ -409,3 +409,11 @@ table.tape tr.me td { background: rgba(200, 230, 80, .06); }
 .agrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 6px 14px; }
 .agrid label { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
 .agrid input:not([type=checkbox]) { width: 70px; }
+
+/* 📡 activity popup: spinner and step colours (as in DLMM Flip Terminal) */
+.actpanel .spin { display: inline-block; animation: actspin 1.2s linear infinite; }
+@keyframes actspin { to { transform: rotate(360deg); } }
+.acts1.pos { color: var(--green); }
+.acts1.neg { color: var(--red); }
+.acth [data-acttoggle] { cursor: pointer; }
+.actpanel .linkbtn { background: none; border: 0; color: var(--blue); cursor: pointer; font-size: 11.5px; padding: 2px 4px; }

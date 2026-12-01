@@ -18,6 +18,18 @@ port sendiri, env sendiri.
 | **Index health** | Chip ⛓ nulis jumlah pool v4/v3, jam histori, lag block, dan error kalau ada. Baris di bawah tabel: RPC publik vs Alchemy hari ini. |
 | **Data tambahan** | Umur pool, TVL + mcap dari DexScreener (chain `elysium`, udah dicek), APR dari fee 1 jam, jumlah trader 1 jam, nama hook v4 (sekali, disimpan di disk). Portfolio: nilai dalam $ dan HYPE, fee yang udah di-claim (log Collect v3) masuk PnL. |
 
+## 📡 Aktivitas (pojok kanan bawah)
+
+Semua transaksi, dari klik maupun dari auto (buka ladder, close, claim, close+swap, re-entry, flip, cleanup, jual sisa token), muncul di popup pojok kanan bawah, mirip DLMM Flip Terminal. Tiap langkah kelihatan live: simulasi, terkirim, masuk (berapa detik + fee gas HYPE) dengan link tx-nya. ✓ hijau = masuk, ✗ merah = gagal plus alasannya.
+
+- Transaksi baru bikin popup kebuka sendiri, walaupun tadi dilipat.
+- **hapus** buang yang udah selesai. ▾ / ▸ buat lipat.
+- Riwayatnya disimpan di `data/activity_log.jsonl`, jadi 40 terakhir tetap ada abis server restart.
+
+## Di iPhone (Scriptable, baca doang)
+
+`scriptable/` isinya dua script Scriptable, **Elysium Pool** dan **Elysium Portfolio**: widget + tabel pool dan posisi, langsung dari chain, tanpa Mac dan tanpa private key. Cara pasang: [scriptable/README.md](scriptable/README.md).
+
 ## Kenapa tadi cuma 1 pool
 
 Index swap nyimpen pool yang **gagal** di-resolve (RPC publik ke-limit, atau `eth_getLogs` Initialize kepanjangan di chain 100ms) sebagai “bukan pool USDC/HYPE”. Abis itu head-nya sudah maju, jadi jam itu nggak di-scan ulang. Hasilnya tabel nempel di 1 pool.

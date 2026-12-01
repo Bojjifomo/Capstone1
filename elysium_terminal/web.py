@@ -289,7 +289,7 @@ def run_trade(script: str, args: list[str], wallet: str, timeout: int = 600, poo
     if _trade_lock.locked():
         feed.step(act, "nunggu transaksi lain selesai (satu wallet, satu antrean)")
     with _trade_lock:
-        res = node.run(script, args, timeout=timeout, on_progress=lambda p: feed.step(act, p.get("msg"), hash=p.get("hash")))
+        res = node.run(script, args, timeout=timeout, on_progress=lambda p: feed.step(act, p.get("msg"), hash=p.get("hash"), ok=p.get("ok")))
     res["practice"] = practice_mode()
     res["activity"] = act["id"]
     feed.finish(act, res)
@@ -784,6 +784,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "bad json"}, 400)
         cfg = self.cfg
         try:
+            if self.path == "/api/activity/clear":
+                return self._json({"ok": True, "cleared": feed.clear(), **feed.recent()})
             if self.path == "/api/prefs":
                 if self.headers.get("X-ELY-Trade") != "1":
                     return self._json({"ok": False, "error": "missing header"}, 403)
@@ -947,6 +949,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve(cfg: dict, host: str = "127.0.0.1", port: int = 8893) -> None:
     Handler.cfg = cfg
+    feed.configure(DATA)
     ix = make_index(cfg)
     STATE["ix"], STATE["book"] = ix, pools.Book(ix, cfg)
     print("Index swap: baca chain (pertama kali ±15–30 detik buat 1 jam terakhir)…", flush=True)

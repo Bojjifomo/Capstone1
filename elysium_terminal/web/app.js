@@ -1027,14 +1027,25 @@ function renderPortfolio() {
 }
 
 // ---------- 📡 activity (what the server is doing, step by step) ----------
+// Bottom-right popup, as in DLMM Flip Terminal: every transaction (a click or an auto rule) with its
+// steps live. A new one pops the panel open; "hapus" clears the finished ones. History survives a restart.
 const activity = {
-  data: null, timer: null, open: store.get("actOpen", true), seen: 0,
+  data: null, timer: null, open: store.get("actOpen", true), lastId: null,
   kick() { clearTimeout(this.timer); this.timer = setTimeout(() => this.load(), 600); },
   async load() {
     clearTimeout(this.timer);
-    try { this.data = await getJson("/api/activity", null, 10000); this.paint(); } catch (e) {}
+    try {
+      this.data = await getJson("/api/activity", null, 10000);
+      const top = (this.data.items || [])[0];
+      if (top && this.lastId !== null && top.id !== this.lastId && !this.open) { this.open = true; store.set("actOpen", true); }
+      if (top) this.lastId = top.id; else if (this.lastId === null) this.lastId = 0;
+      this.paint();
+    } catch (e) {}
     const running = this.data && this.data.running;
-    this.timer = setTimeout(() => this.load(), running ? 1500 : 15000);
+    this.timer = setTimeout(() => this.load(), running ? 1500 : 10000);
+  },
+  async clear() {
+    try { this.data = await trade.call("/api/activity/clear", {}); this.paint(); } catch (e) { alert("Gagal: " + e.message); }
   },
   paint() {
     const el = $("#actPanel"), d = this.data;
@@ -1042,19 +1053,27 @@ const activity = {
     const items = (d.items || []).slice(0, 8);
     el.classList.toggle("hidden", !items.length);
     if (!items.length) return;
-    const icon = a => ({ running: "⏳", done: "✓", simulated: "🧪", failed: "✗", noop: "·" }[a.status] || "·");
-    const when = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-    const head = `<div class="acth" data-acttoggle>📡 Aktivitas ${d.running ? `<b class="warn">${d.running} jalan</b>` : ""}<span class="spacer"></span>${this.open ? "▾" : "▸"}</div>`;
+    const icon = a => a.status === "running" ? `<span class="spin">⏳</span>`
+      : ({ done: `<span class="pos">✓</span>`, simulated: "🧪", failed: `<span class="neg">✗</span>`, noop: `<span class="muted">·</span>` }[a.status] || "·");
+    const now = Date.now() / 1000;
+    const ago = t => { const s = Math.max(0, Math.round(now - t)); return s < 60 ? s + "s" : s < 3600 ? Math.round(s / 60) + "m" : s < 86400 ? Math.round(s / 3600) + "j" : Math.round(s / 86400) + "h"; };
+    const dur = a => Math.round((a.endedAt || now) - a.startedAt) + "s";
+    const tone = x => x.ok === false || /gagal|revert|error|batal/i.test(x.msg) ? "neg" : x.ok === true || /: masuk \d|lolos|✓/.test(x.msg) ? "pos" : "";
+    const running = d.running;
+    const head = `<div class="acth"><span data-acttoggle>📡 <b>Aktivitas</b> <span class="${running ? "warn" : "muted"}">${running ? running + " jalan" : "selesai"}</span></span>
+      <span class="spacer" data-acttoggle></span>${running ? "" : `<button class="linkbtn" data-actclear title="Hapus yang udah selesai">hapus</button>`}
+      <button class="linkbtn" data-acttoggle>${this.open ? "▾" : "▸"}</button></div>`;
     if (!this.open) { el.innerHTML = head; return; }
     el.innerHTML = head + `<div class="actlist">${items.map(a => `
       <div class="actitem ${a.status}"><div class="actt">${icon(a)} <b>${esc(a.title)}</b>${a.auto ? ` <span class="kchip">auto</span>` : ""}${a.practice ? ` <span class="kchip">practice</span>` : ""}
-        <span class="spacer"></span><span class="muted">${when(a.startedAt)}${a.endedAt ? " · " + Math.round(a.endedAt - a.startedAt) + "s" : ""}</span></div>
-        ${(a.status === "running" ? a.steps : a.steps.slice(-4)).map(x => `<div class="acts1">${esc(x.msg)}${x.hash ? " " + txLink(x.hash) : ""}</div>`).join("")}
+        <span class="spacer"></span><span class="muted" title="${new Date(a.startedAt * 1000).toLocaleString()}">${a.status === "running" ? dur(a) : dur(a) + " · " + ago(a.endedAt || a.startedAt) + " lalu"}</span></div>
+        ${a.steps.slice(a.status === "running" ? -12 : -8).map(x => `<div class="acts1 ${tone(x)}">${tone(x) === "pos" ? "✓ " : ""}${esc(x.msg)}${x.hash ? " " + txLink(x.hash) : ""}</div>`).join("")}
         ${a.result && a.result.error ? `<div class="acts1 neg">${esc(a.result.error)}</div>` : a.result && a.result.note ? `<div class="acts1 muted">${esc(a.result.note)}</div>` : ""}
       </div>`).join("")}</div>`;
   },
 };
 document.addEventListener("click", e => {
+  if (e.target.closest("[data-actclear]")) return activity.clear();
   if (!e.target.closest("[data-acttoggle]")) return;
   activity.open = !activity.open;
   store.set("actOpen", activity.open);
