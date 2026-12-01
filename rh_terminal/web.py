@@ -222,6 +222,20 @@ def auto_set(pool: str, symbol: str, pct: float | None) -> dict:
         return d
 
 
+def run_job(title: str, script: str, args: list[str], timeout: int) -> dict:
+    """node.run as its own 📡 activity entry (kind auto), unless the caller is already inside a job."""
+    if getattr(node._tls, "job", None) is not None:
+        return node.run(script, args, timeout=timeout)
+    job = node.job_start(title, "auto")
+    with node.job_context(job):
+        try:
+            res = node.run(script, args, timeout=timeout)
+        except Exception as exc:
+            res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    node.job_finish(job, res)
+    return res
+
+
 SELL_TRIES = 6
 
 
@@ -236,7 +250,7 @@ def _retry_sells(cfg: dict, wallet: str) -> None:
                 "--maxloss", str(cfg["trade"]["maxLossPct"])]
         if practice_mode():
             args += ["--dry-run", "--owner", wallet]
-        res = node.run("swap.mjs", args, timeout=300)
+        res = run_job(f"Auto jual sisa {a.get('symbol') or pool[:8]} ({int(a.get('sellTries') or 0) + 1}/{SELL_TRIES})", "swap.mjs", args, 300)
         tries = int(a.get("sellTries") or 0) + 1
         ok = bool(res.get("ok"))
         with _auto_lock:
@@ -293,7 +307,7 @@ def auto_exit_once(cfg: dict, wallet: str, pf: dict | None = None) -> list[dict]
         args = ["--ids", ids, "--maxloss", str(cfg["trade"]["maxLossPct"])]
         if practice_mode():
             args += ["--dry-run", "--owner", wallet]
-        res = node.run("reenter.mjs", args, timeout=900)
+        res = run_job(f"Auto exit {g['symbol']} (TP +{a['pct']:g}%)", "reenter.mjs", args, 900)
         ok = bool(res.get("ok"))
         left = res.get("leftover")
         if ok:
@@ -419,7 +433,7 @@ def reentry_once(cfg: dict, wallet: str, pf: dict) -> list[dict]:
                 "--reopen", "--slices", str(pl["slices"]), "--top", "0", "--bottom", str(pl["bottom"])]
         if practice_mode():
             args += ["--dry-run", "--owner", wallet]
-        res = node.run("reenter.mjs", args, timeout=900)
+        res = run_job(f"Auto re-entry {sym}", "reenter.mjs", args, 900)
         ok = bool(res.get("ok"))
         if ok and res.get("dryRun"):
             msg = f"simulasi (practice mode): {pl['slices']} slice sampai −{pl['bottom']:g}%"
@@ -481,7 +495,7 @@ def flip_run(cfg: dict, wallet: str, row: dict, to: str, source: str = "auto", f
         script = "reenter.mjs"
     if practice_mode():
         args += ["--dry-run", "--owner", wallet]
-    res = node.run(script, args, timeout=900)
+    res = run_job(f"Flip {row['symbol']} → {to}", script, args, 900)
     ok, now, sym = bool(res.get("ok")), time.time(), row["symbol"]
     new = res.get("positions") or []
     with _auto_lock:
@@ -628,6 +642,85 @@ _REFUSED_PAGE = ("RH Terminal cuma bisa dibuka dari Mac ini atau lewat Tailscale
                  "Nyalain Tailscale di device ini, lalu buka http://<nama-mac>:8892\n").encode()
 
 
+def _trade_run(script: str, args: list[str], wallet: str, timeout: int = 600) -> dict:
+    if practice_mode():
+        args = args + ["--dry-run", "--owner", wallet]
+    res = node.run(script, args, timeout=timeout)
+    res["practice"] = practice_mode()
+    with _lock:
+        for k in [k for k in _cache if isinstance(k, tuple)]:
+            _cache.pop(k, None)
+    return res
+
+
+TRADE_PATHS = ("/api/trade/open", "/api/trade/close", "/api/trade/claim", "/api/trade/reenter", "/api/trade/cleanup",
+               "/api/trade/flip")
+
+
+def trade_title(path: str, body: dict) -> str:
+    sym = body.get("symbol") or (str(body.get("pool") or "")[:8] or "")
+    if path == "/api/trade/open":
+        return f"Buka ladder {sym} ${float(body.get('usd') or 0):,.0f}"
+    if path == "/api/trade/reenter":
+        return f"{'Re-entry' if body.get('reopen') else 'Close+swap'} {sym}"
+    if path == "/api/trade/flip":
+        return f"Flip {sym} → {body.get('to')}"
+    return {"/api/trade/close": "Close", "/api/trade/claim": "Claim fee", "/api/trade/cleanup": "Cleanup wallet"}[path] + (f" {sym}" if sym else "")
+
+
+def trade_exec(path: str, cfg: dict, body: dict, wallet: str) -> dict:
+    """One trade from the page. Runs in the request, or in a background job the 📡 panel follows (async)."""
+    if path == "/api/trade/flip":
+        to = str(body.get("to") or "")
+        if to not in ("ask", "bid"):
+            return {"ok": False, "error": "to: ask | bid"}
+        row = next((x for x in portfolio_of(wallet, force=True)["rows"] if x["pool"] == str(body["pool"])), None)
+        if not row:
+            return {"ok": False, "error": "ladder di pool ini nggak ketemu di wallet trading"}
+        return flip_run(cfg, wallet, row, to, source="manual", force=bool(body.get("force")))
+    if path == "/api/trade/open":
+        pos = cfg["position"]
+        usd = float(body["usd"])
+        args = node.ladder_args(str(body["pool"]), usd, int(body.get("slices") or pos["ladderSlices"]),
+                                float(body.get("top") if body.get("top") is not None else pos["rangeTopPct"]),
+                                float(body.get("bottom") or pos["rangeBottomPct"]), STATE["ix"].eth_usd())
+        res = _trade_run("open_ladder.mjs", args, wallet)
+        append("decisions.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
+                                   "decision": "enter", "sizeUsd": usd, "override": bool(body.get("override")),
+                                   "practice": res.get("practice"), "positions": res.get("positions"), "ok": res.get("ok"),
+                                   "hash": res.get("hash"), "error": res.get("error")})
+        return res
+    if path in ("/api/trade/close", "/api/trade/claim"):
+        ids = [str(int(x)) for x in body["ids"]]
+        claim = path.endswith("claim")
+        res = _trade_run("close.mjs", ["--ids", ",".join(ids)] + (["--claim"] if claim else []), wallet, 300)
+        append("closes.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
+                                "ids": ids, "rule": "claim" if claim else (body.get("rule") or "close"),
+                                **{k: res.get(k) for k in ("ok", "error", "hash", "practice")}})
+        return res
+    if path == "/api/trade/reenter":
+        ids = [str(int(x)) for x in body["ids"]]
+        pos = cfg["position"]
+        args = ["--ids", ",".join(ids), "--maxloss", str(float(body.get("maxloss") or cfg["trade"]["maxLossPct"]))]
+        if body.get("reopen"):
+            args += ["--reopen", "--slices", str(int(body.get("slices") or len(ids))),
+                     "--top", str(float(body.get("top") if body.get("top") is not None else pos["rangeTopPct"])),
+                     "--bottom", str(abs(float(body.get("bottom") or pos["rangeBottomPct"])))]
+        res = _trade_run("reenter.mjs", args, wallet, 900)
+        append("closes.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
+                                "ids": ids, "rule": "reenter" if body.get("reopen") else "close-swap",
+                                **{k: res.get(k) for k in ("ok", "error", "step", "practice")}})
+        return res
+    if path == "/api/trade/cleanup":
+        lst = cleanup_list(wallet)
+        args = ["--tokens", json.dumps(lst), "--minusd", str(float(body.get("minusd") or 1)),
+                "--maxloss", str(float(body.get("maxloss") or cfg["trade"]["maxLossPct"]))]
+        res = _trade_run("cleanup.mjs", args, wallet, 900)
+        append("closes.jsonl", {"ts": _now_iso(), "source": "web", "rule": "cleanup", **{k: res.get(k) for k in ("ok", "error", "tokens", "practice")}})
+        return res
+    return {"ok": False, "error": f"unknown {path}"}
+
+
 class ClientGone(Exception):
     """The browser closed the connection (tab closed, phone locked, refresh) before the answer was sent."""
 
@@ -719,6 +812,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"rows": watchlist()})
             if u.path == "/api/settings":
                 return self._json({"form": settings.form(self.cfg, load_config(overlay=False)), "overlay": settings.load()})
+            if u.path == "/api/job":
+                j = node.job_get(q.get("id", ""))
+                return self._json({"ok": bool(j), "job": j, **({} if j else {"error": "job nggak ketemu (server restart?)"})})
+            if u.path == "/api/jobs":
+                return self._json({"ok": True, "jobs": node.jobs_view()})
             if u.path == "/api/config":
                 load_env(reload=True)                       # a key pasted into .env works without a restart
                 tw = node.trade_wallet() if not node.ready() else {"ok": False}
@@ -747,16 +845,6 @@ class Handler(BaseHTTPRequestHandler):
         ctype = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
                  ".svg": "image/svg+xml", ".png": "image/png"}.get(f.suffix, "application/octet-stream")
         self._send(200, f.read_bytes(), ctype)
-
-    def _trade(self, script: str, args: list[str], wallet: str, timeout: int = 600) -> dict:
-        if practice_mode():
-            args = args + ["--dry-run", "--owner", wallet]
-        res = node.run(script, args, timeout=timeout)
-        res["practice"] = practice_mode()
-        with _lock:
-            for k in [k for k in _cache if isinstance(k, tuple)]:
-                _cache.pop(k, None)
-        return res
 
     def do_POST(self):
         if self._refuse_outsider():
@@ -812,53 +900,25 @@ class Handler(BaseHTTPRequestHandler):
                 if mode not in flip.MODES:
                     return self._json({"ok": False, "error": f"mode: {flip.MODES}"}, 400)
                 return self._json({"ok": True, "flip": flip_set(str(body["pool"]), str(body.get("symbol") or ""), mode)["pools"]})
-            if self.path == "/api/trade/flip":
-                to = str(body.get("to") or "")
-                if to not in ("ask", "bid"):
-                    return self._json({"ok": False, "error": "to: ask | bid"}, 400)
-                row = next((x for x in portfolio_of(wallet, force=True)["rows"] if x["pool"] == str(body["pool"])), None)
-                if not row:
-                    return self._json({"ok": False, "error": "ladder di pool ini nggak ketemu di wallet trading"}, 400)
-                return self._json(flip_run(cfg, wallet, row, to, source="manual", force=bool(body.get("force"))))
-            if self.path == "/api/trade/open":
-                pos = cfg["position"]
-                usd = float(body["usd"])
-                args = node.ladder_args(str(body["pool"]), usd, int(body.get("slices") or pos["ladderSlices"]),
-                                        float(body.get("top") if body.get("top") is not None else pos["rangeTopPct"]),
-                                        float(body.get("bottom") or pos["rangeBottomPct"]), STATE["ix"].eth_usd())
-                res = self._trade("open_ladder.mjs", args, wallet)
-                append("decisions.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
-                                           "decision": "enter", "sizeUsd": usd, "override": bool(body.get("override")),
-                                           "practice": res.get("practice"), "positions": res.get("positions"), "ok": res.get("ok"),
-                                           "hash": res.get("hash"), "error": res.get("error")})
-                return self._json(res)
-            if self.path in ("/api/trade/close", "/api/trade/claim"):
-                ids = [str(int(x)) for x in body["ids"]]
-                claim = self.path.endswith("claim")
-                res = self._trade("close.mjs", ["--ids", ",".join(ids)] + (["--claim"] if claim else []), wallet, 300)
-                append("closes.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
-                                        "ids": ids, "rule": "claim" if claim else (body.get("rule") or "close"),
-                                        **{k: res.get(k) for k in ("ok", "error", "hash", "practice")}})
-                return self._json(res)
-            if self.path == "/api/trade/reenter":
-                ids = [str(int(x)) for x in body["ids"]]
-                pos = cfg["position"]
-                args = ["--ids", ",".join(ids), "--maxloss", str(float(body.get("maxloss") or cfg["trade"]["maxLossPct"]))]
-                if body.get("reopen"):
-                    args += ["--reopen", "--slices", str(int(body.get("slices") or len(ids))),
-                             "--top", str(float(body.get("top") if body.get("top") is not None else pos["rangeTopPct"])),
-                             "--bottom", str(abs(float(body.get("bottom") or pos["rangeBottomPct"])))]
-                res = self._trade("reenter.mjs", args, wallet, 900)
-                append("closes.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
-                                        "ids": ids, "rule": "reenter" if body.get("reopen") else "close-swap",
-                                        **{k: res.get(k) for k in ("ok", "error", "step", "practice")}})
-                return self._json(res)
-            if self.path == "/api/trade/cleanup":
-                lst = cleanup_list(wallet)
-                args = ["--tokens", json.dumps(lst), "--minusd", str(float(body.get("minusd") or 1)),
-                        "--maxloss", str(float(body.get("maxloss") or cfg["trade"]["maxLossPct"]))]
-                res = self._trade("cleanup.mjs", args, wallet, 900)
-                append("closes.jsonl", {"ts": _now_iso(), "source": "web", "rule": "cleanup", **{k: res.get(k) for k in ("ok", "error", "tokens", "practice")}})
+            if self.path in TRADE_PATHS:
+                title = trade_title(self.path, body)
+                job = node.job_start(title)
+                path = self.path
+                if body.get("async"):
+                    # a background job: the page follows its steps (/api/job) in the 📡 activity panel
+
+                    def work():
+                        with node.job_context(job):
+                            try:
+                                res = trade_exec(path, cfg, body, wallet)
+                            except Exception as exc:
+                                res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                            node.job_finish(job, res)
+                    threading.Thread(target=work, daemon=True).start()
+                    return self._json({"ok": True, "jobId": job["id"], "title": title})
+                with node.job_context(job):
+                    res = trade_exec(path, cfg, body, wallet)
+                node.job_finish(job, res)
                 return self._json(res)
         except ClientGone:
             raise

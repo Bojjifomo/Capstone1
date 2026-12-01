@@ -374,8 +374,11 @@ const trade = {
   async call(url, body, retried) {
     if (this.info && this.info.pin && !this.info.local && !this.info.trusted && !this.pin) this.askPin();
     try {
-      return await getJson(url, { method: "POST", headers: { "Content-Type": "application/json", "X-RH-Trade": "1" },
-        body: JSON.stringify(Object.assign({}, body, { pin: this.pin })) }, 900000);
+      // trades run as a server job: the 📡 activity panel shows every step live, the result comes back when done
+      const isTrade = url.startsWith("/api/trade/");
+      const r = await getJson(url, { method: "POST", headers: { "Content-Type": "application/json", "X-RH-Trade": "1" },
+        body: JSON.stringify(Object.assign({}, body, { pin: this.pin }, isTrade ? { async: true } : {})) }, 900000);
+      return r && r.jobId ? await followJob(r.jobId, r.title) : r;
     } catch (e) {
       // the server wants a PIN this page did not ask for (or the one typed was wrong): ask, try once more
       if (/PIN salah/.test(e.message) && !retried) {
@@ -899,3 +902,67 @@ document.querySelectorAll("#bottomnav button").forEach(b => b.onclick = () => {
   setInterval(() => { if (state.wallet) loadPortfolio(); }, every);
   setInterval(tickAge, 5000);
 })();
+
+// ---------- 📡 live activity (from dlmm-flip-terminal): open / close / swap / re-entry / flip, step by step ----------
+const actv = { jobs: [], open: true };
+function actPanel() {
+  let el = document.getElementById("activity");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "activity";
+    el.className = "activity hidden";
+    document.body.appendChild(el);
+    el.addEventListener("click", e => {
+      if (e.target.closest("[data-acttoggle]")) { actv.open = !actv.open; paintActivity(); }
+      if (e.target.closest("[data-actclose]")) { actv.jobs = actv.jobs.filter(j => !j.done); paintActivity(); }
+    });
+  }
+  return el;
+}
+function paintActivity() {
+  const el = actPanel();
+  const jobs = actv.jobs.slice(0, 6);
+  el.classList.toggle("hidden", !jobs.length);
+  if (!jobs.length) return;
+  const running = jobs.filter(j => !j.done).length;
+  const secs = j => Math.round(((j.done ? j.t1 : Date.now() / 1000) - j.t0));
+  el.innerHTML = `<div class="acthead"><b>📡 Aktivitas</b> <span class="muted">${running ? `${running} jalan` : "selesai"}</span><span class="spacer"></span>
+      ${running ? "" : '<button class="linkbtn" data-actclose>hapus</button>'}<button class="linkbtn" data-acttoggle>${actv.open ? "▾" : "▸"}</button></div>` +
+    (actv.open ? jobs.map(j => {
+      const st = j.done ? (j.ok ? '<span class="pos">✓</span>' : '<span class="neg">✗</span>') : '<span class="spin">⏳</span>';
+      const steps = (j.steps || []).slice(-8).map(x => `<div class="actstep ${x.ok === false ? "neg" : x.ok ? "pos" : ""}">${esc(x.msg)}</div>`).join("");
+      const e = j.error || (j.result && j.result.error);
+      const err = j.done && !j.ok && e ? `<div class="actstep neg">${esc(String(e).slice(0, 220))}</div>` : "";
+      return `<div class="actjob">${st} <b>${esc(j.title)}</b> <span class="muted">${j.kind === "auto" ? "auto · " : ""}${secs(j)}s</span>${steps}${err}</div>`;
+    }).join("") : "");
+}
+function upsertJob(j) {
+  const i = actv.jobs.findIndex(x => x.id === j.id);
+  if (i >= 0) actv.jobs[i] = j; else actv.jobs.unshift(j);
+  actv.jobs.sort((a, b) => b.t0 - a.t0);
+  paintActivity();
+}
+async function followJob(id, title) {
+  upsertJob({ id, title, t0: Date.now() / 1000, steps: [{ msg: "mulai…" }], done: false, kind: "manual" });
+  for (let i = 0; i < 1800; i++) {               // up to ~45 min
+    await new Promise(r => setTimeout(r, 1500));
+    let r;
+    try { r = await getJson(`/api/job?id=${id}`, null, 15000); } catch (e) { continue; }
+    if (!r.ok) throw new Error(r.error || "job hilang");
+    upsertJob(r.job);
+    if (r.job.done) { setTimeout(() => { if (state.wallet) loadPortfolio(true); }, 2000); return r.job.result; }
+  }
+  throw new Error("job kelamaan: cek Portfolio");
+}
+// auto jobs (auto exit, auto re-entry, flip, jual ulang) show up on their own
+async function pollJobs() {
+  try {
+    const r = await getJson("/api/jobs", null, 10000);
+    const fresh = (r.jobs || []).filter(j => j.kind === "auto" && (!j.done || Date.now() / 1000 - (j.t1 || 0) < 600));
+    for (const j of fresh) upsertJob(j);
+  } catch (e) {}
+  const busy = actv.jobs.some(j => !j.done);
+  setTimeout(pollJobs, busy ? 2000 : 15000);
+}
+setTimeout(pollJobs, 3000);
+setInterval(() => { if (actv.jobs.some(j => !j.done)) paintActivity(); }, 1000);   // running seconds

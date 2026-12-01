@@ -7,6 +7,7 @@
 // 3) --reopen: a fresh ladder at today's price with all the quote that came back (ETH keeps gas)
 // If the sale fails or is refused, nothing is re-opened and the token stays in the wallet.
 // What came back is read from the receipts, never from a balance a lagging node might report.
+import { progress } from "./progress.mjs";
 import { args, done, fail, pickTradeProvider, loadSigner, quoteSide, slot0, planLadder, openCalldata, approvalTxs, sendTx,
   deadline, mintedIds, positionInfo, positionAmounts, waitForBalance, POSITION_MANAGER, ZERO } from "./lib.mjs";
 import { closePositions } from "./close.mjs";
@@ -77,9 +78,11 @@ try {
       out.steps.push({ step: "swap", failed: String(e.shortMessage || e.message).slice(0, 200) });
       out.leftover = { token, pool: poolId, amount: tokOut };
       out.saleError = String(e.shortMessage || e.message).slice(0, 200);
+      progress(`✗ token belum kejual: ${out.saleError.slice(0, 120)} (tetap lanjut)`, { ok: false });
     }
   } else {
     out.steps.push({ step: "swap", skipped: "nggak ada token keluar (ladder belum pernah kena harga), langsung lanjut" });
+    progress("nggak ada token keluar (ladder belum kena harga): nggak ada yang dijual");
   }
   out.quoteBack = quoteBack;
 
@@ -90,6 +93,7 @@ try {
     let dep = quoteBack - reserve;
     if (dep <= 0n) throw new Error(`close cuma balikin ${quoteBack} (raw) ${quote === ZERO ? "ETH" : "USDG"}: nggak ada yang bisa dibuka ulang`);
     // the close/sale is mined; make sure the node we simulate on sees the money too
+    progress("nunggu USDG hasil close kebaca di wallet…");
     const bal = await waitForBalance(pr, quote, owner, dep + reserve);
     if (bal - reserve < dep) {
       if (bal - reserve <= 0n) throw new Error("RPC belum lihat dana dari close (node ketinggalan); coba Zap manual sebentar lagi");
@@ -98,6 +102,7 @@ try {
     const s0 = await slot0(pr, poolId);
     const plan = planLadder(key, s0.tick, dep, q === 0, shape(ids.length));
     const total = plan.slices.reduce((s, x) => s + x.amount, 0n);
+    progress(`buka ladder baru ${plan.slices.length} slice di harga sekarang, sampai −${plan.realEnd.toFixed(0)}%…`);
     for (const t of await approvalTxs(pr, owner, quote, POSITION_MANAGER, total)) out.steps.push({ step: "approve", ...(await sendTx(signer, t)) });
     const tx = openCalldata(key, plan, q === 0, owner, deadline());
     const r = await sendTx(signer, { ...tx, to: POSITION_MANAGER, label: `re-open ${plan.slices.length} slices` }, { retries: 3 });

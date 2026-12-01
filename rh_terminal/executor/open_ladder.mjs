@@ -1,6 +1,7 @@
 // Open an RH ladder in a USDG / ETH / WETH pool, quote-only, below the price.
 //   node open_ladder.mjs --pool 0x<poolId> --usd 400 [--ethusd 2230] --slices 5 --top 0 --bottom 60 [--plan | --dry-run --owner 0x..]
 //   --amount <quote units> instead of --usd. --plan: work out the ladder, read-only.
+import { progress } from "./progress.mjs";
 import { args, done, fail, withRead, pickTradeProvider, loadSigner, poolKey, slot0, quoteSide, decimalsOf, balanceOf,
   planLadder, openCalldata, approvalTxs, sendTx, deadline, mintedIds, POSITION_MANAGER, ZERO, USDG, ethers } from "./lib.mjs";
 
@@ -44,6 +45,7 @@ try {
   const reserve = quote === ZERO ? 50_000_000_000_000n : 0n;      // keep ~0.00005 ETH for gas
   if (bal < total + reserve) throw new Error(`wallet holds ${Number(bal) / 10 ** dec} ${quote === USDG ? "USDG" : "ETH"}, ladder needs ${Number(total + reserve) / 10 ** dec}`);
   const steps = [];
+  progress(`buka ladder ${plan.slices.length} slice · ${Number(total) / 10 ** dec} ${quote === USDG ? "USDG" : "ETH"}…`);
   const appr = await approvalTxs(pr, owner, quote, POSITION_MANAGER, total);
   for (const t of appr) steps.push(dry ? { label: t.label, needed: true } : await sendTx(signer, t));
   const tx = openCalldata(key, plan, q === 0, owner, deadline());

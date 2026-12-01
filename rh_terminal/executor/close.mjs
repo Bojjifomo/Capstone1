@@ -1,6 +1,7 @@
 // Close (burn: withdraw 100% + collect fees) or claim fees from positions, one transaction.
 //   node close.mjs --ids 123,124 [--claim] [--dry-run --owner 0x..]
 import { pathToFileURL } from "node:url";
+import { progress } from "./progress.mjs";
 import { args, done, fail, pickTradeProvider, loadSigner, positionInfo, closeCalldata, sendTx, deadline,
   receivedFromLogs, ethDeltaAt, POSITION_MANAGER, ZERO } from "./lib.mjs";
 
@@ -10,6 +11,7 @@ export async function closePositions({ ids, claim = false, dry = false, owner, s
   const who = (dry ? owner : signer.address).toLowerCase();
   const pr = signer ? signer.provider : (await pickTradeProvider());
   const ps = [];
+  progress(`baca ${ids.length} posisi di chain…`);
   for (const id of ids) {
     const p = await positionInfo(pr, id);
     if (p.owner !== who) throw new Error(`position ${id} belongs to ${p.owner}, not ${who}`);
@@ -17,6 +19,7 @@ export async function closePositions({ ids, claim = false, dry = false, owner, s
   }
   const cur = [...new Set(ps.flatMap(p => [p.key.currency0, p.key.currency1]))];
   const data = closeCalldata(ps, who, deadline(), claim);
+  progress(`${claim ? "claim fee" : "close"} ${ps.length} slice dalam 1 transaksi…`);
   const r = await sendTx(signer, { to: POSITION_MANAGER, data, label: `${claim ? "claim" : "close"} ${ps.length}` }, { dryRun: dry, from: who });
   let received = {};
   if (!dry) {

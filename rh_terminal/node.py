@@ -10,7 +10,10 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
+import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,20 +81,104 @@ def _log(script: str, args: list[str], res: dict) -> None:
         pass
 
 
+# ---------- live activity (from dlmm-flip-terminal): jobs whose steps the executor reports while it runs ----------
+# The executor writes "@@{json}" lines on stderr (executor/progress.mjs). run() reads them as they come and adds
+# them to the job of the calling thread (job_context); the web shows them in its 📡 activity panel.
+JOBS: dict = {}
+_jobs_lock = threading.Lock()
+_tls = threading.local()
+
+
+def job_start(title: str, kind: str = "manual") -> dict:
+    job = {"id": uuid.uuid4().hex[:10], "title": title, "kind": kind, "t0": time.time(), "steps": [], "done": False,
+           "ok": None, "result": None}
+    with _jobs_lock:
+        JOBS[job["id"]] = job
+        for jid in sorted(JOBS, key=lambda k: JOBS[k]["t0"])[:-40]:      # keep the last 40
+            JOBS.pop(jid, None)
+    return job
+
+
+def job_step(msg: str, ok: bool | None = None, job: dict | None = None) -> None:
+    job = job or getattr(_tls, "job", None)
+    if job is None:
+        return
+    with _jobs_lock:
+        job["steps"].append({"t": time.time(), "msg": str(msg)[:300], "ok": ok})
+        del job["steps"][:-120]
+
+
+def job_finish(job: dict, res: dict) -> None:
+    with _jobs_lock:
+        job["done"], job["ok"], job["result"], job["t1"] = True, bool(res.get("ok")), res, time.time()
+
+
+@contextmanager
+def job_context(job: dict):
+    prev = getattr(_tls, "job", None)
+    _tls.job = job
+    try:
+        yield job
+    finally:
+        _tls.job = prev
+
+
+def job_get(jid: str) -> dict | None:
+    with _jobs_lock:
+        j = JOBS.get(jid)
+        return json.loads(json.dumps(j, default=str)) if j else None
+
+
+def jobs_view(limit: int = 12) -> list[dict]:
+    with _jobs_lock:
+        rows = sorted(JOBS.values(), key=lambda j: -j["t0"])[:limit]
+        return [{**{k: v for k, v in j.items() if k != "result"}, "error": (j.get("result") or {}).get("error")} for j in rows]
+
+
 def run(script: str, args: list[str], timeout: int = 300) -> dict:
     missing = ready()
     if missing:
         return {"ok": False, "error": missing}
+    job = getattr(_tls, "job", None)
+    proc = subprocess.Popen(["node", str(EXECUTOR / script), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, env=dict(os.environ), bufsize=1)
+    err: list[str] = []
+
+    def read_err():
+        for line in proc.stderr:
+            if line.startswith("@@"):
+                try:
+                    p = json.loads(line[2:])
+                    job_step(p.get("msg", ""), p.get("ok"), job)
+                    continue
+                except ValueError:
+                    pass
+            err.append(line)
+
+    reader = threading.Thread(target=read_err, daemon=True)
+    reader.start()
+    killed = {"v": False}
+
+    def kill():
+        killed["v"] = True
+        proc.kill()
+
+    timer = threading.Timer(timeout, kill)
+    timer.start()
     try:
-        r = subprocess.run(["node", str(EXECUTOR / script), *args], capture_output=True, text=True,
-                           timeout=timeout, env=dict(os.environ))
-    except subprocess.TimeoutExpired:
+        out = proc.stdout.read()
+        proc.wait()
+    finally:
+        timer.cancel()
+    reader.join(timeout=5)
+    if killed["v"] and not out.strip().endswith("}"):
+        job_step(f"✗ {script} dihentikan setelah {timeout} detik", False, job)
         return {"ok": False, "error": f"{script} nggak selesai dalam {timeout} detik (cek tx di explorer sebelum coba lagi)"}
-    res = last_json(r.stdout)
+    res = last_json(out)
     if res is not None:
         _log(script, args, res)
         return res
-    return {"ok": False, "error": (r.stderr.strip() or r.stdout.strip())[-600:]}
+    return {"ok": False, "error": ("".join(err).strip() or out.strip())[-600:]}
 
 
 def key_configured() -> bool:

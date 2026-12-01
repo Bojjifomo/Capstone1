@@ -8,6 +8,7 @@
 //
 // Refuses (notReady) while the slices still hold USDG on chain (the price has not gone through all of them),
 // unless --force. One JSON line on stdout: {ok, steps, positions (new ids), depositToken, depositUsd...}.
+import { progress } from "./progress.mjs";
 import { args, done, fail, pickTradeProvider, loadSigner, quoteSide, slot0, planLadder, openCalldata, approvalTxs, sendTx,
   deadline, mintedIds, positionInfo, positionAmounts, waitForBalance, rawPrice01, POSITION_MANAGER } from "./lib.mjs";
 import { closePositions } from "./close.mjs";
@@ -72,12 +73,14 @@ try {
   if (tokOut <= 0n) throw new Error("close nggak balikin token: nggak ada yang di-flip");
 
   out.step = "flip";
+  progress("nunggu token hasil close kebaca di wallet…");
   const bal = await waitForBalance(pr, token, owner, tokOut);   // the close is mined; the node may lag
   const dep = bal < tokOut ? bal : tokOut;
   if (dep <= 0n) throw new Error("RPC belum lihat token dari close (node ketinggalan); coba Flip lagi sebentar");
   const s1 = await slot0(pr, poolId);
   const plan = planLadder(key, s1.tick, dep, tokenIsC0, shape);
   const total = plan.slices.reduce((s, x) => s + x.amount, 0n);
+  progress(`pasang token jadi ask ${plan.slices.length} slice DI ATAS harga…`);
   for (const t of await approvalTxs(pr, owner, token, POSITION_MANAGER, total)) out.steps.push({ step: "approve", ...(await sendTx(signer, t)) });
   const tx = openCalldata(key, plan, tokenIsC0, owner, deadline());
   const r = await sendTx(signer, { ...tx, to: POSITION_MANAGER, label: `ask ${plan.slices.length} slices` }, { retries: 3 });

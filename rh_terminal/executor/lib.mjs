@@ -12,6 +12,7 @@
 //   swap     UniversalRouter.execute(V4_SWAP): SWAP_EXACT_IN_SINGLE + SETTLE_ALL + TAKE_ALL on an
 //            exact PoolKey (decoded from mined router swaps on this chain)
 import { createRequire } from "node:module";
+import { progress } from "./progress.mjs";
 const require = createRequire(import.meta.url);
 const { ethers } = require("ethers");
 
@@ -291,24 +292,29 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 export async function sendTx(signer, { to, data, value = 0n, label = "tx" }, { dryRun = false, from, retries = 0 } = {}) {
   const provider = signer ? signer.provider : await pickTradeProvider();
   const sender = from || (signer && signer.address);
+  progress(`simulasi ${label}…`);
   for (let i = 0; ; i++) {
     try {
       await provider.call({ from: sender, to, data, value });
       break;
     } catch (e) {
-      if (i < retries) { await sleep(3000); continue; }
+      if (i < retries) { progress(`simulasi ${label} belum lolos (node ketinggalan?), coba lagi ${i + 1}/${retries}…`); await sleep(3000); continue; }
+      progress(`✗ ${label}: bakal revert, nggak dikirim`, { ok: false });
       throw new Error(`${label}: would revert, not sent (${String(e.shortMessage || e.reason || e.message).slice(0, 160)})`);
     }
   }
-  if (dryRun) return { label, simulated: true };
+  if (dryRun) { progress(`✓ simulasi ${label} lolos (practice: nggak dikirim)`, { ok: true }); return { label, simulated: true }; }
   const gas = (await provider.estimateGas({ from: sender, to, data, value })) * 13n / 10n;
   const who = sender.toLowerCase();
   const pending = await provider.getTransactionCount(sender, "pending");
   const nonce = Math.max(pending, _nextNonce[who] || 0);
   const tx = await signer.sendTransaction({ to, data, value, gasLimit: gas, chainId: CHAIN_ID, nonce });
   _nextNonce[who] = nonce + 1;
+  const t0 = Date.now();
+  progress(`kirim ${label} · tx ${tx.hash.slice(0, 10)}… nunggu masuk block`);
   const rc = await tx.wait(1, 180_000);
-  if (!rc || rc.status !== 1) throw new Error(`${label}: reverted on chain ${tx.hash}`);
+  if (!rc || rc.status !== 1) { progress(`✗ ${label} revert di chain`, { ok: false }); throw new Error(`${label}: reverted on chain ${tx.hash}`); }
+  progress(`✓ ${label} masuk block ${rc.blockNumber} · ${((Date.now() - t0) / 1000).toFixed(1)}s`, { ok: true });
   return { label, hash: tx.hash, gasUsed: rc.gasUsed, fee: rc.gasUsed * (rc.gasPrice || 0n), logs: rc.logs, block: rc.blockNumber };
 }
 

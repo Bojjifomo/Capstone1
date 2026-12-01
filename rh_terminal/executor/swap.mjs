@@ -3,6 +3,7 @@
 // minOut = pool price x (1 - fee) x (1 - maxloss): a sale that would land further below the pool's
 // own price than that reverts in simulation and is never sent.
 import { pathToFileURL } from "node:url";
+import { progress } from "./progress.mjs";
 import { args, done, fail, pickTradeProvider, loadSigner, poolKey, poolIdOf, slot0, quoteSide, balanceOf, approvalTxs,
   swapCalldata, sendTx, deadline, rawPrice01, receivedFromLogs, ethDeltaAt, UNIVERSAL_ROUTER, ZERO } from "./lib.mjs";
 
@@ -18,7 +19,8 @@ export async function sellToken({ signer, owner, pool, key, amount, maxLossPct =
   const quote = q === 0 ? key.currency0 : key.currency1;
   if (amount === "all") amount = await balanceOf(pr, token, owner);
   amount = BigInt(amount);
-  if (amount <= 0n) return { skipped: "nothing to sell", steps: [] };
+  if (amount <= 0n) { progress("nggak ada token buat dijual"); return { skipped: "nothing to sell", steps: [] }; }
+  progress(`jual token ke ${quote === ZERO ? "ETH" : "USDG"} lewat Universal Router (batal kalau > ${maxLossPct}% di bawah harga pool)…`);
   const s0 = await slot0(pr, pool);
   const zeroForOne = token === key.currency0;          // selling currency0 -> currency1
   const p01 = rawPrice01(s0.sqrtPriceX96);
@@ -42,6 +44,7 @@ export async function sellToken({ signer, owner, pool, key, amount, maxLossPct =
     r = await sendTx(signer, { ...tx, label: "sell token" }, { dryRun: dry, from: owner, retries: 3 });
   } catch (e) {
     if (!partial || !/would revert/.test(e.message)) throw e;
+    progress(`jual semua bakal jatuh > ${maxLossPct}% di bawah harga pool: cari ukuran yang masih aman…`);
     // biggest amount whose sale stays inside maxLoss: binary search on simulations (calls, nothing sent)
     let lo = 0n, hi = amount;
     for (let i = 0; i < 8 && hi - lo > amount / 200n; i++) {
@@ -58,6 +61,7 @@ export async function sellToken({ signer, owner, pool, key, amount, maxLossPct =
     r = await sendTx(signer, { ...tx, label: "sell token (sebagian)" }, { dryRun: dry, from: owner, retries: 2 });
   }
   steps.push(r);
+  if (!dry) progress(`✓ token kejual${sell < amount ? ` ${Number(sell * 1000n / amount) / 10}% (sisanya tetap di wallet)` : ""}`, { ok: true });
   // from the receipt, never a balance read from a lagging node; ETH: gas added back
   const got = dry ? null : quote === ZERO ? (await ethDeltaAt(pr, owner, r.block)) + (r.fee || 0n)
     : receivedFromLogs(r.logs, owner, [quote])[quote];

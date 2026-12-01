@@ -508,3 +508,30 @@ class AutoLoopWiring(unittest.TestCase):
         w.flip_once(self.cfg, "0xw", {"rows": [lad(state="below")]})
         self.assertEqual(self.sent, [])
         self.assertTrue(w.flip_load()["pools"]["0xpool"]["ready"])
+
+
+class Jobs(unittest.TestCase):
+    def test_executor_steps_land_in_the_job(self):
+        import shutil
+        from rh_terminal import node
+        if not shutil.which("node"):
+            self.skipTest("no node")
+        with tempfile.TemporaryDirectory() as t:
+            nl = chr(10)
+            Path(t, "fake.mjs").write_text(nl.join([
+                'const nl = String.fromCharCode(10);',
+                'process.stderr.write("@@" + JSON.stringify({msg: "simulasi close 3…"}) + nl);',
+                'process.stderr.write("some other line" + nl);',
+                'process.stderr.write("@@" + JSON.stringify({msg: "✓ close masuk block", ok: true}) + nl);',
+                'console.log(JSON.stringify({ok: true, hash: "0xabc"}));']) + nl)
+            (Path(t) / "node_modules" / "ethers").mkdir(parents=True)
+            with mock.patch.object(node, "EXECUTOR", Path(t)):
+                job = node.job_start("Close TEST")
+                with node.job_context(job):
+                    res = node.run("fake.mjs", [])
+                node.job_finish(job, res)
+        self.assertEqual(res, {"ok": True, "hash": "0xabc"})
+        got = node.job_get(job["id"])
+        self.assertEqual([s["msg"] for s in got["steps"]], ["simulasi close 3…", "✓ close masuk block"])
+        self.assertTrue(got["done"] and got["ok"])
+        self.assertIn(job["id"], [j["id"] for j in node.jobs_view()])
