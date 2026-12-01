@@ -53,6 +53,8 @@ DEFAULT_GLOBAL = {
     "maxNotionalUsd": 2000.0,
     "slippageBps": 100,
     "staleAskHours": 12,
+    "reentryAbovePct": 5.0,
+    "respectEntryCheck": True,
 }
 _LIMITS = {
     "holdSec": (0, 86400, int),
@@ -61,6 +63,7 @@ _LIMITS = {
     "maxNotionalUsd": (1.0, 1_000_000.0, float),
     "slippageBps": (1, 1000, int),
     "staleAskHours": (1, 720, float),
+    "reentryAbovePct": (0, 100, float),
 }
 
 
@@ -74,6 +77,13 @@ def _num(v, lo, hi, kind, default):
     return kind(min(hi, max(lo, x)))
 
 
+def _flag(v) -> bool:
+    """A yes/no from JSON or a form: "0", "false", "off" and "" are no."""
+    if isinstance(v, str):
+        return v.strip().lower() not in ("", "0", "false", "off", "no")
+    return bool(v)
+
+
 def clean_global(changes: dict, current: dict | None = None) -> dict:
     g = dict(DEFAULT_GLOBAL)
     g.update({k: v for k, v in (current or {}).items() if k in DEFAULT_GLOBAL})
@@ -81,7 +91,9 @@ def clean_global(changes: dict, current: dict | None = None) -> dict:
         if k in (changes or {}):
             g[k] = _num(changes[k], lo, hi, kind, g[k])
     if "paused" in (changes or {}):
-        g["paused"] = bool(changes["paused"])
+        g["paused"] = _flag(changes["paused"])
+    if "respectEntryCheck" in (changes or {}):
+        g["respectEntryCheck"] = _flag(changes["respectEntryCheck"])
     return g
 
 
@@ -174,9 +186,20 @@ def decide(rule: dict, row: dict, g: dict, now: float) -> dict:
     if want == "hold":
         patch["outSince"] = None
         return out("none", f"di luar range ({'atas' if side == 'above' else 'bawah'}), rule-nya diam")
-    if want == "reentry" and side == "above" and next_to_price(row):
-        patch["outSince"] = None
-        return out("none", "range sudah tepat di bawah harga, re-entry tidak mengubah apa-apa")
+    if want == "reentry" and side == "above":
+        # as in DLMM Flip Terminal: only once the price holds a few % over the range's top, and not right
+        # after a pump (the entry check of the pool now). The hold timer starts at the threshold.
+        over, need = row.get("abovePct"), float(g.get("reentryAbovePct") or 0)
+        if over is not None and over < need:
+            patch["outSince"] = None
+            return out("none", f"harga {over:+.1f}% di atas range · re-entry di +{need:g}%")
+        gates = row.get("entryGates") or []
+        if g.get("respectEntryCheck", True) and gates:
+            patch["outSince"] = None
+            return out("none", "re-entry nunggu entry check lolos: " + "; ".join(str(x) for x in gates[:2]))
+        if next_to_price(row):
+            patch["outSince"] = None
+            return out("none", "range sudah tepat di bawah harga, re-entry tidak mengubah apa-apa")
     since = rule.get("outSince") if rule.get("outSide") == side else None
     if since is None:
         since = now

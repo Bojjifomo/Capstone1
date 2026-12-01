@@ -409,6 +409,13 @@ def _group_row(grp: dict, cfg: dict, meta: dict, book, now: float) -> dict:
         if hi - lo <= LADDER_MAX_TICKS:
             at = lambda t: cap * 1.0001 ** ((-(t - tick)) if flip else (t - tick))
             cap_lo, cap_hi = sorted((at(lo), at(hi)))
+    # How far the token price sits over the range's top (re-entry waits for a few % of it). Ticks run
+    # the other way when the quote is currency0.
+    above_pct = None
+    if flip and tick < lo:
+        above_pct = (1.0001 ** (lo - tick) - 1) * 100
+    elif not flip and tick >= hi:
+        above_pct = (1.0001 ** (tick - hi) - 1) * 100
     # How far the price is from the edge it would cross next, in percent of price.
     edge_pct = None
     if lo <= tick < hi:
@@ -429,7 +436,7 @@ def _group_row(grp: dict, cfg: dict, meta: dict, book, now: float) -> dict:
         "feesQuote": sum(x["feesQuote"] for x in ps), "feesToken": sum(x["feesToken"] for x in ps),
         "supply": supply, "decimals": dt, "tickLower": lo, "tickUpper": hi,
         "widthPct": (1.0001 ** (hi - lo) - 1) * 100 if hi - lo <= LADDER_MAX_TICKS else None,
-        "rangePct": frac * 100 if frac is not None else None, "edgePct": edge_pct,
+        "rangePct": frac * 100 if frac is not None else None, "edgePct": edge_pct, "abovePct": above_pct,
         "pnlUsd": pnl, "pnlPct": pnl / deposit * 100 if pnl is not None and deposit else None,
         "openedAt": opened, "heldHours": (now - opened) / 3600 if opened else None,
         "rebalances": int(m.get("rebalances") or 0),

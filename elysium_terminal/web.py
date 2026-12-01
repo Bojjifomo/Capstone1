@@ -1,5 +1,5 @@
 """Elysium Terminal, web version: Uniswap v4 and v3 pools on Elysium with the entry check, PING,
-watchlist, ladder zap, tight ranges, and your wallet's positions (one row per open) with close,
+watchlist, ladder zap, and your wallet's positions (one row per open) with close,
 claim, re-entry, cleanup and per-position auto rules (TP, SL, re-entry or close out of range).
 
   python3 -m elysium_terminal web                  # http://localhost:8893 (ELYSIUM_WEB_PORT in .env)
@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import auto, chain, depth, feed, filters, groups, journal, lptape, narrative, node, pools, portfolio, settings, tight
+from . import auto, chain, depth, feed, filters, groups, journal, lptape, narrative, node, pools, portfolio, settings
 from .cli import DATA, append, env_report, load_config, load_env, make_index, notify, practice_mode
 
 STATIC = Path(__file__).resolve().parent / "web"
@@ -201,7 +201,8 @@ def _pf_view(pf: dict) -> dict:
     if tw.get("ok") and tw.get("address", "").lower() == pf.get("wallet") and not pf.get("partial"):
         store.adopt_legacy(pf["rows"], time.time())
     left = [v for v in leftovers().values() if v.get("status") != "done" or time.time() - (v.get("checkedAt") or v.get("at") or 0) < 6 * 3600]
-    return {**pf, "auto": store.view(), "autoCheckSec": _auto_check_sec(), "practice": practice_mode(), "leftovers": left}
+    return {**pf, "auto": store.view(), "autoCheckSec": _auto_check_sec(), "practice": practice_mode(), "leftovers": left,
+            "tpChoices": list(TP_CHOICES)}
 
 
 def _drop_pf_cache() -> None:
@@ -328,6 +329,7 @@ def _register(res: dict, kind: str, ids=None, **meta) -> str | None:
 # data/auto.json: one rule per position (see auto.py). While this process runs, a thread
 # reads the portfolio every web.autoExitCheckMin minutes (default 1) and acts on armed rules. Nothing runs in the browser.
 AUTO_CHECK_SEC = 60
+TP_CHOICES = (3, 5, 10, 20)
 
 
 def _auto_check_sec() -> int:
@@ -488,6 +490,9 @@ def auto_once(cfg: dict, wallet: str) -> list[dict]:
     if view["global"]["paused"] or not any(r.get("status") == "armed" for r in view["rules"].values()):
         return []
     pf = portfolio_of(wallet, force=True)
+    for r in pf["rows"]:                       # the pool's entry check now, for the re-entry gate
+        snap = _snapshot_row(r["pool"])
+        r["entryGates"] = ((snap or {}).get("verdict") or {}).get("gatesFailed") if snap else None
 
     def execute(action, rule, row, decision):
         if action == "exit":
@@ -532,72 +537,12 @@ def _pool_loop(cfg: dict) -> None:
         time.sleep(max(1, float(Handler.cfg["web"].get("refreshMin", 2))) * 60)
 
 
-# ----------------------------------------------------------------- tight ----
-def _tight_store() -> tight.Store:
-    return tight.Store(DATA)
-
-
-def _tight_view(width: str | None, target: str | None) -> dict:
-    """Signals from the pool snapshot already in memory. Does not start a new chain poll."""
-    store = _tight_store()
-    cfg = store.config()
-    screen = dict(cfg)
-    if width not in (None, ""):
-        screen["widthPct"] = tight.sanitize_config({"widthPct": width}, screen)["widthPct"]
-    if target not in (None, ""):
-        screen["targetPctPerHour"] = tight.sanitize_config({"targetPctPerHour": target}, screen)["targetPctPerHour"]
-    with _lock:
-        hit = _cache.get("pools")
-    data = hit["data"] if hit else pool_rows(False)
-    ix = STATE.get("ix")
-    now = time.time()
-    coverage = (data.get("index") or {}).get("coverageHours") or 0
-    fee_source = "index" if coverage >= 1 else "perkiraan volume × fee, jendela index belum sejam"
-    cards = []
-    for r in data.get("rows") or []:
-        if r.get("tick") is None:
-            continue
-        key = r.get("key") or {}
-        points = ix.series(r["pool"]) if ix is not None else []
-        cards.append(tight.screen_row({
-            "pool": r["pool"], "symbol": r.get("symbol"), "quoteSymbol": r.get("quoteSymbol"),
-            "dex": r.get("dex"), "tick": r.get("tick"), "tickSpacing": r.get("tickSpacing") or 0,
-            "fees1h": (r.get("fees") or {}).get("1h"), "tvlUsd": r.get("tvlUsd"),
-            "vol1h": (r.get("vol") or {}).get("1h"), "swaps1h": (r.get("swaps") or {}).get("1h"),
-            "feePpm": r.get("lpFee"), "feeSource": fee_source, "feeWindowSec": 3600,
-            "hooks": r.get("hooks"), "quoteIsToken0": key.get("currency0") == r.get("quote"),
-            "notionalUsd": data.get("sizeUsd"), "dynamicFee": r.get("dynamicFee"),
-        }, points, now, screen))
-    prev = store.signals()
-    nxt = {}
-    for c in cards:
-        st = tight.apply_hysteresis((prev.get(c["pool"]) if c.get("pool") else None),
-                                    bool(c["verdict"]["rawAbove"] and c["supported"]),
-                                    now, int(screen["enterPolls"]), int(screen["exitPolls"]))
-        if c.get("pool"):
-            nxt[c["pool"]] = st
-        c["listed"] = bool(st.get("on"))
-        c["passes"] = int(st.get("above") or 0)
-    store.save_signals(nxt)
-    # Everything a tight range can be opened on, best first. A pool that fails the filter is
-    # still shown with its reasons; hiding it left the tab empty on a volatile day.
-    rank = {"lolos filter": 0, "di bawah target": 1}
-    tvl = {r["pool"]: r.get("tvlUsd") or 0 for r in data.get("rows") or []}
-    for c in cards:
-        c["tvlUsd"] = tvl.get(c["pool"])
-    keep = [c for c in cards if c["supported"] and c["verdict"]["grossPctPerHour"] is not None
-            and (c["listed"] or (c["tvlUsd"] or 0) >= 1000)]
-    keep.sort(key=lambda c: (not c["listed"], rank.get(c["verdict"]["status"], 2), -(c["verdict"]["grossPctPerHour"] or -1)))
-    age = None if not hit else max(0, now - hit["t"])
-    astore = _auto_store()
-    return {
-        "t": now, "screen": {"widthPct": screen["widthPct"], "targetPctPerHour": screen["targetPctPerHour"]},
-        "rows": keep[:40], "scanned": len(cards), "listed": sum(1 for c in cards if c["listed"]),
-        "rejected": sum(1 for c in cards if c["verdict"]["status"] == "tidak cocok"),
-        "feeSource": fee_source, "snapshotAgeSec": age, "auto": astore.view(), "log": astore.log_tail(12),
-        "autoCheckSec": _auto_check_sec(), "practice": practice_mode(),
-        "note": "Daftar ini tidak membuka posisi sendiri. %/jam adalah fee seluruh pool dibagi TVL, bukan fee posisi lo.",
-    }
+# ------------------------------------------------------------- auto view ----
+def _auto_view() -> dict:
+    """Limits, armed rules and the last decisions, for the ⚙ Auto window in Portfolio."""
+    store = _auto_store()
+    return {**store.view(), "log": store.log_tail(20), "autoCheckSec": _auto_check_sec(), "practice": practice_mode(),
+            "tpChoices": list(TP_CHOICES)}
 
 
 def _snapshot_row(pool: str) -> dict | None:
@@ -741,8 +686,8 @@ class Handler(BaseHTTPRequestHandler):
                 if ix is not None:
                     ix.poll_sec = 30 if time.time() - LAST_CLIENT < 90 else 180
                 return self._json({"ok": True})
-            if u.path == "/api/tight":
-                return self._json(_tight_view(q.get("width"), q.get("target")))
+            if u.path == "/api/auto":
+                return self._json(_auto_view())
             if u.path == "/api/series":
                 pid = (q.get("pool") or "").lower()
                 if not pid:
@@ -839,26 +784,6 @@ class Handler(BaseHTTPRequestHandler):
             return self._json({"ok": False, "error": "bad json"}, 400)
         cfg = self.cfg
         try:
-            if self.path == "/api/tight/plan":
-                pool = str(body.get("pool") or "").lower()
-                row = _snapshot_row(pool)
-                if not row or row.get("tick") is None:
-                    return self._json({"ok": False, "error": "pool ini belum ada di snapshot (buka tab Pool dulu), atau tick-nya kosong"}, 400)
-                key = row.get("key") or {}
-                fee, tvl = (row.get("fees") or {}).get("1h"), row.get("tvlUsd")
-                gross = (fee / tvl * 100) if fee is not None and tvl else None
-                rev = tight.review_open(
-                    tick=int(row["tick"]), spacing=int(row.get("tickSpacing") or 0),
-                    width_pct=float(body.get("widthPct") or 1), usd=float(body.get("usd") or 0),
-                    quote_is_token0=key.get("currency0") == row.get("quote"),
-                    fee_ppm=row.get("lpFee"), slippage_bps=int(body.get("slippageBps") or 100),
-                    gross_pct_per_hour=gross)
-                rev.update(pool=pool, symbol=row.get("symbol"), quoteSymbol=row.get("quoteSymbol"),
-                           quoteUsd=row.get("quoteUsd"), tvlUsd=row.get("tvlUsd"))
-                hooks = str(row.get("hooks") or chain.ZERO).lower()
-                if rev.get("ok") and not ((row.get("dex") in ("v3", "v4")) and hooks == chain.ZERO and not row.get("dynamicFee")):
-                    rev.update(ok=False, unsupported=True, error="pool ber-hook atau fee dinamis: tight range tidak didukung")
-                return self._json(rev)
             if self.path == "/api/prefs":
                 if self.headers.get("X-ELY-Trade") != "1":
                     return self._json({"ok": False, "error": "missing header"}, 403)
@@ -914,6 +839,15 @@ class Handler(BaseHTTPRequestHandler):
                 row = _find_row(wallet, gid)
                 if row is None:
                     return self._json({"ok": False, "error": "posisi ini tidak ada di wallet trading (refresh portfolio)"}, 400)
+                if body.get("merge"):
+                    # one dropdown changed (TP, re-entry or flip): keep the rest of the rule as it is
+                    cur = store.view()["rules"].get(gid) or {}
+                    keep = {k: cur.get(k) for k in ("tp", "sl", "above", "below", "flip") if cur.get(k) is not None}
+                    if cur.get("sl") is not None:
+                        keep["sl"] = abs(cur["sl"])
+                    body = {**keep, **{k: v for k, v in body.items() if k in ("tp", "sl", "above", "below", "flip")}}
+                    if cur.get("status") not in (None, "armed", "done", "failed"):
+                        return self._json({"ok": False, "error": "rule ini lagi jalan atau nunggu dicek: tunggu / lanjutkan dulu"}, 400)
                 store.set_rule(gid, body, row, time.time())
                 return self._json({"ok": True, "auto": store.view()})
             if self.path == "/api/auto/resume":
@@ -930,32 +864,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "auto": store.view()})
 
             # ---- trades -----------------------------------------------------
-            if self.path == "/api/trade/tight-open":
-                pool = str(body["pool"]).lower()
-                usd = float(body["usd"])
-                if not usd > 0:
-                    return self._json({"ok": False, "error": "ukuran harus > 0"}, 400)
-                row = _snapshot_row(pool) or {}
-                quote_usd = row.get("quoteUsd") or (1.0 if row.get("quoteSymbol") == "USDC" else STATE["ix"].hype_usd())
-                if not quote_usd:
-                    return self._json({"ok": False, "error": "harga quote belum kebaca, coba lagi sebentar"}, 400)
-                width = tight.sanitize_config({"widthPct": body.get("widthPct")}, {})["widthPct"]
-                slip = auto.clean_global({"slippageBps": body.get("slippageBps")}, store.view()["global"])["slippageBps"]
-                args = ["--mode", "open", "--pool", pool, "--usd", str(usd), "--quote-usd", str(quote_usd),
-                        "--width", f"{width:g}", "--slippage-bps", str(slip)]
-                res = run_trade("tight.mjs", args, wallet, 600, pool=pool, kind="open", symbol=body.get("symbol") or row.get("symbol"),
-                                title=f"Buka tight {body.get('symbol') or row.get('symbol') or ''} ${usd:,.0f}")
-                gid = _register(res, "tight", depositQuote=res.get("depositQuote"), widthPct=width, entry=_entry_snapshot(pool))
-                res["id"] = gid
-                rule = auto.clean_rule(body.get("rule") or {})
-                if gid and not auto.is_empty(rule):
-                    store.set_rule(gid, rule,
-                                   {"pool": pool, "symbol": body.get("symbol") or row.get("symbol")}, time.time())
-                    res["ruleArmed"] = True
-                append("decisions.jsonl", {"ts": _now_iso(), "source": "tight", "pool": pool, "symbol": body.get("symbol"),
-                                           "decision": "enter", "sizeUsd": usd, "widthPct": width, "id": gid,
-                                           **{k: res.get(k) for k in ("ok", "error", "hash", "practice", "stage", "sent")}})
-                return self._json(res)
             if self.path == "/api/trade/reenter":
                 row = _find_row(wallet, str(body["id"]), force=True)
                 if row is None:
