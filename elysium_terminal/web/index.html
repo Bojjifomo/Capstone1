@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Elysium Terminal</title>
-<link rel="stylesheet" href="style.css?v=5">
+<link rel="stylesheet" href="style.css?v=6">
 </head>
 <body>
 <header class="top">
@@ -109,12 +109,12 @@
           <th class="r">PNL<small>$ · % · nilai · fee</small></th>
           <th>RANGE<small>mcap bawah ▮ atas · posisi harga</small></th>
           <th>STATUS<small>alert · range</small></th>
-          <th><button class="btn" id="cleanupBtn" title="Jual sisa token di wallet ke USDC/HYPE">Cleanup</button></th>
+          <th><button class="btn" id="cleanupBtn" title="Jual sisa token di wallet ke USDC/HYPE">Cleanup</button> <button class="btn" id="reviewBtn" title="Hasil posisi yang udah ditutup, per koin dan per aturan filter">📊 Review</button></th>
         </tr></thead>
         <tbody></tbody>
       </table>
       <div class="cards" id="pfCards"></div>
-      <div class="phoneonly cleanrow"><button class="btn" id="cleanupBtn2">🧹 Cleanup wallet</button></div>
+      <div class="phoneonly cleanrow"><button class="btn" id="cleanupBtn2">🧹 Cleanup wallet</button> <button class="btn" id="reviewBtn2">📊 Review</button></div>
       <div class="empty" id="pfEmpty">Isi wallet lalu Load. Tanpa private key: cuma baca.</div>
     </div>
     <div class="note" id="pfRules"></div>
@@ -141,6 +141,7 @@
   <button data-view="tight">🎯<span>Tight</span></button>
   <button data-view="portfolio">💼<span>Portfolio</span></button>
 </nav>
+<div class="actpanel hidden" id="actPanel"></div>
 <div class="modal hidden" id="modal"><div class="card" id="modalCard"></div></div>
 <script>
   // Separate from app.js on purpose: if app.js can't even be parsed, this still says so.
@@ -162,6 +163,6 @@
     }, 8000);
   })();
 </script>
-<script src="app.js?v=6"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

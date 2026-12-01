@@ -367,9 +367,20 @@ function renderDetail(r, keepChart) {
     </div>
     <div class="note">Zap = ladder ${esc(r.quoteSymbol)}-only (slice sama lebar, isi 1:2:…:n, paling dalam paling gede). v4 lewat PositionManager, v3 lewat NFT multicall. Key cuma di executor.
       Disimulasikan dulu sebelum dikirim. Ubah bentuk default di ⚙. Gate & flag ini nilai awal, bukan hasil backtest: atur sesuai pengalaman lu.</div>
-    <div class="chart" id="miniChart"><div class="empty">Chart dari index…</div></div>`;
+    <div class="chart" id="miniChart"><div class="empty">Chart dari index…</div></div>
+    <div class="dsec"><div class="dsech"><b>🔎 Narasi</b><span class="spacer"></span>
+      <button class="btn mini" id="narrBtn">🔎 Riset narasi</button><button class="btn mini" id="narrForce" title="Paksa riset baru (abaikan cache 6 jam)">↻</button></div>
+      <div id="narrBox"><span class="muted">…</span></div>
+      <div class="muted">Claude Code di Mac ini (langganan Claude, bukan API key), cuma web search. Konteks, bukan sinyal: bisa salah.</div></div>
+    <div class="dsec"><div class="dsech"><b>LP tape</b> <span class="muted">siapa nambah / narik likuiditas</span><span class="spacer"></span>
+      <button class="btn mini" id="tapeBtn">${store.get("tapeAuto", false) ? "↻" : "▸ tampilkan"}</button></div><div id="tapeBox"></div></div>`;
   if (old) $("#detail .chart").replaceWith(old);
   else loadSeries(r.pool);
+  loadNarrative(r);
+  $("#narrBtn").onclick = () => runNarrative(r, false);
+  $("#narrForce").onclick = () => runNarrative(r, true);
+  $("#tapeBtn").onclick = () => { store.set("tapeAuto", true); $("#tapeBtn").textContent = "↻"; loadTape(r); };
+  if (store.get("tapeAuto", false) && !keepChart) loadTape(r);
 }
 
 let chartSeq = 0;
@@ -565,6 +576,7 @@ async function act(p, url, body, confirmMsg, okText) {
   if (!guard() || state.busy[p.id]) return;
   if (!practice() && !confirm(confirmMsg)) return;
   state.busy[p.id] = practice() ? "simulasi…" : "jalan… (bisa 1–3 menit, jangan ditutup)";
+  activity.kick();
   delete state.note[p.id];
   renderPortfolio();
   let target = p.id;
@@ -614,6 +626,29 @@ async function cleanupWallet(btn) {
   finally { btn.disabled = false; btn.textContent = old; }
 }
 
+// ---------- bid-ask flip (per position) ----------
+// bid (what you open, quote-only) the price fell through = all token: flip re-opens that token above the price.
+// ask (token-only, from a flip) the price ran up through = all quote: flip re-opens it below the price.
+function flipTo(p) {
+  if (p.hooked || p.dynamicFee) return null;
+  if (p.kind === "ask") return p.state === "above" ? "bid" : null;
+  return p.state === "below" ? "ask" : null;
+}
+function flipBtn(p, dis) {
+  const to = flipTo(p);
+  if (!to) return "";
+  const ready = (autoOf(p.id) || {}).flipReady;
+  return `<button class="btn ${ready ? "go" : ""}" data-act="flip" data-id="${p.id}" ${dis} title="${to === "ask" ? `Close, lalu buka lagi ${esc(p.symbol)}-nya (nggak dijual) sebagai range bentuk sama di ATAS harga` : `Close, lalu buka lagi ${esc(p.quoteSymbol)}-nya sebagai range bentuk sama di BAWAH harga`}">🔁 Flip → ${to}</button>`;
+}
+const flipPos = p => {
+  const to = flipTo(p);
+  return act(p, "/api/trade/flip", {},
+    to === "ask"
+      ? `FLIP → ASK ${posName(p)}\n1) Close (fee ikut)\n2) ${p.symbol} yang keluar TIDAK dijual\n3) Dibuka lagi bentuk yang sama (${shapeWord(p)}), ${p.symbol} saja, tepat di ATAS harga sekarang\n\nTokennya kejual jadi ${p.quoteSymbol} kalau harga balik naik. Kalau harga terus turun, lu tetap pegang token. Lanjut?`
+      : `FLIP → BID ${posName(p)}\n1) Close (fee ikut)\n2) ${p.quoteSymbol} yang keluar dibuka lagi bentuk yang sama, tepat di BAWAH harga sekarang\n\nLanjut?`,
+    s => s.notReady ? "belum ketembus on-chain, nggak dikirim" : s.dryRun ? `Close lolos; flip → ${to} baru jalan kalau live.` : `flip → ${to} selesai`);
+};
+
 // ---------- auto rules (per position) ----------
 const ACT_WORD = { hold: "diam", reentry: "re-entry", rebalance: "re-entry", close: "close + swap" };
 function autoCell(p) {
@@ -624,6 +659,7 @@ function autoCell(p) {
     if (a.sl) chips.push(`SL ${a.sl}%`);
     if (a.above && a.above !== "hold") chips.push(`↑ ${ACT_WORD[a.above]}`);
     if (a.below && a.below !== "hold") chips.push(`↓ ${ACT_WORD[a.below]}`);
+    if (a.flip && a.flip !== "off") chips.push(`🔁 flip ${a.flip}`);
   }
   let st = "";
   if (a) {
@@ -651,6 +687,8 @@ function openAuto(p) {
       <label>Stop loss, PnL ≤ −<span><input id="aSl" value="${a.sl ? Math.abs(a.sl) : ""}" placeholder="off" inputmode="decimal"> %</span></label>
       <label>Harga NAIK lewat atas range <small>posisi jadi 100% ${esc(p.quoteSymbol)}, fee berhenti</small>${sel("aAbove", a.above)}</label>
       <label>Harga TURUN lewat bawah range <small>posisi jadi 100% ${esc(p.symbol)}</small>${sel("aBelow", a.below)}</label>
+      <label>🔁 Flip bid-ask <small>nyala = yang ketembus ke bawah nggak dijual, tapi dibuka lagi di ATAS harga (menggantikan aksi "turun" di atas); ask yang ketembus ke atas dibuka lagi di BAWAH harga</small>
+        <select id="aFlip">${["off", "alert", "auto"].map(v => `<option value="${v}" ${v === (a.flip || "off") ? "selected" : ""}>${v === "off" ? "off" : v === "alert" ? "alert: kabarin + tombol Flip" : "auto: langsung flip"}</option>`).join("")}</select></label>
     </div>
     <p class="muted">Re-entry = close, jual token ke ${esc(p.quoteSymbol)}, lalu buka lagi bentuk yang sama (${esc(shapeWord(p))}) pakai ${esc(p.quoteSymbol)} saja, tepat di bawah harga saat itu. Tidak ada token yang dibeli.</p>
     <p class="muted">TP/SL = close + swap. Aksi range nunggu harga di luar <b>${g.holdSec}s</b>, jeda antar aksi <b>${g.cooldownSec}s</b>, maks <b>${g.maxPerDay}×</b>/hari, cuma kalau nilai posisi ≤ <b>${fmtUsd(g.maxNotionalUsd)}</b>. Ubah batas ini di tab 🎯 Tight.</p>
@@ -671,8 +709,8 @@ function openAuto(p) {
   };
   $("#aOff").onclick = () => send({});
   $("#aSave").onclick = () => {
-    const body = { tp: $("#aTp").value.trim(), sl: $("#aSl").value.trim(), above: $("#aAbove").value, below: $("#aBelow").value };
-    const does = [body.tp && `TP +${body.tp}%`, body.sl && `SL −${Math.abs(body.sl)}%`, body.above !== "hold" && `naik lewat atas → ${ACT_WORD[body.above]}`, body.below !== "hold" && `turun lewat bawah → ${ACT_WORD[body.below]}`].filter(Boolean);
+    const body = { tp: $("#aTp").value.trim(), sl: $("#aSl").value.trim(), above: $("#aAbove").value, below: $("#aBelow").value, flip: $("#aFlip").value };
+    const does = [body.tp && `TP +${body.tp}%`, body.sl && `SL −${Math.abs(body.sl)}%`, body.above !== "hold" && `naik lewat atas → ${ACT_WORD[body.above]}`, body.below !== "hold" && body.flip === "off" && `turun lewat bawah → ${ACT_WORD[body.below]}`, body.flip !== "off" && `flip bid-ask: ${body.flip}`].filter(Boolean);
     if (does.length && !practice() && !confirm(`Nyalain AUTO buat ${posName(p)}?\n\n${does.join("\n")}\n\nServer bakal mengirim transaksi sendiri saat syaratnya kena.`)) return;
     send(body);
   };
@@ -783,6 +821,11 @@ async function loadPortfolio(force) {
 }
 function stateWord(p) {
   const single = p.posCount === 1;
+  if (p.kind === "ask") {
+    if (p.state === "below") return `ask: pegang ${p.symbol}, nunggu harga naik masuk range`;
+    if (p.state === "above") return `ask ketembus ke atas: 100% ${p.quoteSymbol} (flip → bid)`;
+    if (p.state === "in") return "ask in range: token lagi kejual jadi quote, dapet fee";
+  }
   if (p.state === "in") return single && p.edgePct != null ? `in range · ${p.edgePct.toFixed(2)}% ke tepi terdekat` : "in range, dapet fee";
   if (p.state === "above") return single ? `harga di ATAS range: 100% ${p.quoteSymbol}, fee berhenti` : `di atas ladder (masih ${p.quoteSymbol}), nunggu harga turun`;
   if (p.state === "below") return single ? `harga di BAWAH range: 100% ${p.symbol}` : "lewat bawah ladder (pegang token)";
@@ -797,6 +840,7 @@ function rangeStrip(p) {
     <span class="sub">${esc(stateWord(p))} · mcap sekarang ${mU(p.mcapUsd)}</span>`;
 }
 function kindChip(p) {
+  if (p.kind === "ask") return `<span class="kchip ask" title="Hasil flip: token-only di atas harga">ask${p.posCount > 1 ? " " + p.posCount : ""}${p.rebalances ? " · ↻" + p.rebalances : ""}</span>`;
   if (p.kind === "ladder" || p.posCount > 1) return `<span class="kchip">ladder ${p.posCount}</span>`;
   const w = p.widthPct != null ? " " + p.widthPct.toFixed(p.widthPct < 10 ? 1 : 0) + "%" : "";
   return `<span class="kchip tight">${p.kind === "tight" ? "tight" : "range"}${w}${p.rebalances ? " · ↻" + p.rebalances : ""}</span>`;
@@ -846,7 +890,7 @@ function renderPortfolio() {
       <button class="btn" data-act="claim" data-id="${p.id}" ${p.feesUsd > 0 && !busy ? "" : "disabled"}>Claim</button>
       <button class="btn" data-act="swap" data-id="${p.id}" ${dis} title="Close + jual token ke ${esc(p.quoteSymbol)}">Close+swap</button>
       <button class="btn ${state.depthOpen[p.id] ? "on" : ""}" data-act="depth" data-id="${p.id}" title="Liquidity depth pool di sekitar posisi ini">📊 Depth</button>
-      <button class="btn go" data-act="reenter" data-id="${p.id}" ${dis} title="Close + jual token ke ${esc(p.quoteSymbol)} + buka lagi range yang sama (${esc(p.quoteSymbol)} saja) di harga sekarang">Re-entry</button>`;
+      <button class="btn go" data-act="reenter" data-id="${p.id}" ${dis} title="Close + jual token ke ${esc(p.quoteSymbol)} + buka lagi range yang sama (${esc(p.quoteSymbol)} saja) di harga sekarang">Re-entry</button>${flipBtn(p, dis)}`;
     const res = busy ? `<div class="res rowres muted">⏳ ${esc(busy)}</div>` : note ? `<div class="res rowres ${note.ok ? "" : "neg"}">${note.html}</div>` : "";
     cards.push(`<div class="lcard"><div class="lc1"><div><b class="psym">${head}</b><div class="sub">${sub}</div></div>
       <div class="r"><div class="pnlbig ${cls(p.pnlUsd)}">${p.pnlUsd > 0 ? "+" : ""}${mU(p.pnlUsd)}</div><div class="sub"><span class="${cls(p.pnlPct)}">${fmtPct(p.pnlPct, 2, true)}</span></div></div></div>
@@ -869,6 +913,123 @@ function renderPortfolio() {
   $("#pfRules").textContent = `Satu baris = satu pembukaan (ladder atau satu range). Dua posisi di pool yang sama tetap dua baris, PnL dan rule auto-nya sendiri-sendiri. `
     + `Alert: PnL ≤ ${x.alertAtPnlPct ?? "off"}% · 1/3 bawah ladder ${x.alertBottomThirdOfRange ? "on" : "off"} · lewat semua slice ${x.alertFullyConverted ? "on" : "off"}. `
     + `Deposit: yang dicatat terminal saat buka; posisi dari luar terminal dihitung dari likuiditas (≈).`;
+}
+
+// ---------- 📡 activity (what the server is doing, step by step) ----------
+const activity = {
+  data: null, timer: null, open: store.get("actOpen", true), seen: 0,
+  kick() { clearTimeout(this.timer); this.timer = setTimeout(() => this.load(), 600); },
+  async load() {
+    clearTimeout(this.timer);
+    try { this.data = await getJson("/api/activity", null, 10000); this.paint(); } catch (e) {}
+    const running = this.data && this.data.running;
+    this.timer = setTimeout(() => this.load(), running ? 1500 : 15000);
+  },
+  paint() {
+    const el = $("#actPanel"), d = this.data;
+    if (!el || !d) return;
+    const items = (d.items || []).slice(0, 8);
+    el.classList.toggle("hidden", !items.length);
+    if (!items.length) return;
+    const icon = a => ({ running: "⏳", done: "✓", simulated: "🧪", failed: "✗", noop: "·" }[a.status] || "·");
+    const when = t => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const head = `<div class="acth" data-acttoggle>📡 Aktivitas ${d.running ? `<b class="warn">${d.running} jalan</b>` : ""}<span class="spacer"></span>${this.open ? "▾" : "▸"}</div>`;
+    if (!this.open) { el.innerHTML = head; return; }
+    el.innerHTML = head + `<div class="actlist">${items.map(a => `
+      <div class="actitem ${a.status}"><div class="actt">${icon(a)} <b>${esc(a.title)}</b>${a.auto ? ` <span class="kchip">auto</span>` : ""}${a.practice ? ` <span class="kchip">practice</span>` : ""}
+        <span class="spacer"></span><span class="muted">${when(a.startedAt)}${a.endedAt ? " · " + Math.round(a.endedAt - a.startedAt) + "s" : ""}</span></div>
+        ${(a.status === "running" ? a.steps : a.steps.slice(-4)).map(x => `<div class="acts1">${esc(x.msg)}${x.hash ? " " + txLink(x.hash) : ""}</div>`).join("")}
+        ${a.result && a.result.error ? `<div class="acts1 neg">${esc(a.result.error)}</div>` : a.result && a.result.note ? `<div class="acts1 muted">${esc(a.result.note)}</div>` : ""}
+      </div>`).join("")}</div>`;
+  },
+};
+document.addEventListener("click", e => {
+  if (!e.target.closest("[data-acttoggle]")) return;
+  activity.open = !activity.open;
+  store.set("actOpen", activity.open);
+  activity.paint();
+});
+
+// ---------- 📊 review + journal ----------
+async function openReview(days) {
+  days = days == null ? +store.get("reviewDays", 30) : days;
+  store.set("reviewDays", days);
+  let r;
+  try { r = await getJson(`/api/review?days=${days || 0}`); } catch (e) { return alert("Review gagal: " + e.message); }
+  const sign = v => v == null ? "--" : `<span class="${cls(v)}">${v > 0 ? "+" : ""}${mU(v)}</span>`;
+  const ruleName = k => k.startsWith("level:") ? `entry ${k.slice(6)}` : k.startsWith("gate:") ? `gate gagal: ${k.slice(5)} (override)` :
+    ({ pump1h: "flag pump 1 jam", drop6h: "flag turun 6 jam", tvl: "flag TVL tipis", pool: "flag pool muda", "vol/mcap": "flag vol/mcap", clone: "flag kloningan", hook: "flag pool ber-hook", sellers: "flag seller dominan", night: "flag entry malam" }[k] || k);
+  $("#modalCard").classList.add("wide");
+  $("#modalCard").innerHTML = `<h3>📊 Review <span class="muted">posisi yang udah ditutup dari terminal ini</span></h3>
+    <div class="acts">${[7, 30, 0].map(d => `<button class="btn ${d === days ? "on" : ""}" data-rdays="${d}">${d ? d + " hari" : "semua"}</button>`).join("")}
+      <span class="spacer"></span><a class="btn" href="/api/journal.csv" download>⬇ Jurnal CSV</a></div>
+    ${!r.chains ? `<div class="empty">Belum ada posisi yang ditutup (live) sejak jurnal dimulai. Practice nggak dicatat.</div>` : `
+    <div class="tnums"><span><small>posisi</small><b>${r.chains}</b></span><span><small>PnL total</small><b>${sign(r.pnlUsd)}</b></span>
+      <span><small>menang</small><b>${r.wins}/${r.chains}</b></span><span><small>dengan entry check</small><b>${r.withEntry}</b></span></div>
+    <h4>Per koin</h4>
+    <table class="rtable"><tr><th>koin</th><th class="r">posisi</th><th class="r">PnL</th><th class="r">fee</th><th class="r">harga (PnL − fee)</th><th class="r">menang</th></tr>
+      ${r.coins.map(c => `<tr><td>${esc(c.symbol)}</td><td class="r">${c.n}</td><td class="r">${sign(c.pnlUsd)}</td><td class="r pos">${mU(c.feesUsd)}</td><td class="r">${sign(c.priceUsd)}</td><td class="r">${c.wins}/${c.n}</td></tr>`).join("")}</table>
+    <h4>Aturan filter <span class="muted">rata-rata PnL posisi yang kena aturan itu vs sisanya</span></h4>
+    ${r.rules.length ? `<table class="rtable"><tr><th>aturan saat entry</th><th class="r">kena</th><th class="r">rata-rata</th><th class="r">sisanya</th><th>tanpa ${esc(r.bestCoin || "koin terbaik")}</th></tr>
+      ${r.rules.map(x => `<tr><td>${esc(ruleName(x.rule))}</td><td class="r">${x.n}</td><td class="r">${sign(x.avgPnlUsd)}</td><td class="r">${x.restN ? sign(x.restAvgPnlUsd) : "--"}</td>
+        <td>${x.holdsWithoutBest == null ? `<span class="muted">kurang data</span>` : x.holdsWithoutBest ? "tetap sama" : `<span class="warn">kebalik</span>`}</td></tr>`).join("")}</table>`
+      : `<div class="muted">Belum ada posisi yang dibuka dari terminal ini dengan entry check tercatat.</div>`}`}
+    <p class="muted">${esc(r.note || "")} Re-entry dan flip dihitung satu rangkaian dengan posisi awalnya. ${r.unknown ? r.unknown + " rangkaian tanpa angka PnL dilewati." : ""}</p>
+    <div class="acts"><span class="spacer"></span><button class="btn" id="rClose">Tutup</button></div>`;
+  $("#modal").classList.remove("hidden");
+  $("#rClose").onclick = closeModal;
+  $("#modalCard").querySelectorAll("[data-rdays]").forEach(b => b.onclick = () => openReview(+b.dataset.rdays));
+}
+
+// ---------- 🔎 narrative + LP tape (pool detail) ----------
+const NTAG = { KUAT: "pos", SEDANG: "warn", LEMAH: "muted", BAHAYA: "neg" };
+function narrBox(res) {
+  if (!res) return `<span class="muted">Belum diriset.</span>`;
+  if (!res.ok) return `<span class="neg">✗ ${esc(res.error || "gagal")}</span>`;
+  const txt = esc((res.text || "").replace(/\n?SUMBER:[\s\S]*$/i, "").replace(/\n?TAG:.*$/i, "").trim())
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");
+  const src = (res.sources || []).slice(0, 8).map(x => `<a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.url.replace(/^https?:\/\/(www\.)?/, "").slice(0, 40))}</a>`).join(" · ");
+  return `<div><b class="${NTAG[res.tag] || ""}">${esc(res.tag || "?")}</b> <span class="muted">${new Date(res.t * 1000).toLocaleString()} · ${esc(res.model || "")}${res.cached ? " · cache" : ""}${res.sources && res.sources.length ? "" : " · ⚠ tanpa sumber"}</span></div>
+    <div class="ntext">${txt}</div>${src ? `<div class="muted">Sumber: ${src}</div>` : ""}`;
+}
+async function loadNarrative(r) {
+  try {
+    const d = await getJson(`/api/narrative?mint=${encodeURIComponent(r.token)}`, null, 10000);
+    const el = $("#narrBox");
+    if (el && state.sel === r.pool) {
+      el.innerHTML = narrBox(d.result);
+      if (!d.claudeCode) $("#narrBtn").title = "Claude Code belum ke-install di Mac ini";
+    }
+  } catch (e) {}
+}
+async function runNarrative(r, force) {
+  if (!trade.ready()) return alert(trade.why());
+  const btn = $("#narrBtn");
+  if (btn) { btn.disabled = true; btn.textContent = "🔎 riset… (1–3 menit)"; }
+  activity.kick();
+  try {
+    const res = await trade.call("/api/narrative", { mint: r.token, symbol: r.symbol, pool: r.pool, force: !!force });
+    if ($("#narrBox") && state.sel === r.pool) $("#narrBox").innerHTML = narrBox(res);
+  } catch (e) { if ($("#narrBox")) $("#narrBox").innerHTML = `<span class="neg">✗ ${esc(e.message)}</span>`; }
+  finally { if ($("#narrBtn")) { $("#narrBtn").disabled = false; $("#narrBtn").textContent = "🔎 Riset narasi"; } }
+}
+async function loadTape(r) {
+  const el = $("#tapeBox");
+  if (!el) return;
+  el.innerHTML = `<span class="muted">Baca likuiditas masuk/keluar dari chain…</span>`;
+  try {
+    const d = await getJson(`/api/lptape?pool=${encodeURIComponent(r.pool)}&hours=6`, null, 120000);
+    if (state.sel !== r.pool || !$("#tapeBox")) return;
+    if (d.error) { $("#tapeBox").innerHTML = `<span class="neg">${esc(d.error)}</span>`; return; }
+    const rng = x => x.full ? "full range" : x.loPct == null ? "" : `${x.loPct >= 0 ? "+" : ""}${x.loPct.toFixed(1)}% → ${x.hiPct >= 0 ? "+" : ""}${x.hiPct.toFixed(1)}%`;
+    const ago = t => { const m = (Date.now() / 1000 - t) / 60; return m < 60 ? Math.round(m) + "m" : (m / 60).toFixed(1) + "j"; };
+    $("#tapeBox").innerHTML = `<div class="muted">${d.hours} jam terakhir · masuk <b class="pos">${mU(d.addUsd)}</b> · keluar <b class="neg">${mU(d.removeUsd)}</b> · ${d.wallets} wallet</div>
+      ${d.rows.length ? `<div class="tapewrap"><table class="tape">${d.rows.map(x => `<tr class="${x.me ? "me" : ""}"><td class="${x.kind === "add" ? "pos" : "neg"}">${x.kind === "add" ? "+ masuk" : "− keluar"}</td>
+        <td><a href="${EXPLORER}/address/${x.wallet || ""}" target="_blank" rel="noopener">${x.me ? "lu" : short(x.wallet || "?")}</a></td>
+        <td class="r">${x.approx ? "≈" : ""}${mU(x.usd)}</td><td class="muted">${rng(x)}</td><td class="muted r"><a href="${EXPLORER}/tx/${x.tx}" target="_blank" rel="noopener" title="${x.tx}">${x.at ? ago(x.at) : "tx"} ↗</a></td></tr>`).join("")}</table></div>`
+        : `<div class="muted">Nggak ada yang nambah / narik likuiditas.</div>`}
+      <div class="muted">${esc(d.note)} Range: persen dari harga token sekarang.</div>`;
+  } catch (e) { if ($("#tapeBox")) $("#tapeBox").innerHTML = `<span class="neg">LP tape gagal: ${esc(e.message)}</span>`; }
 }
 
 // ---------- settings ----------
@@ -1242,6 +1403,7 @@ const onPfClick = e => {
   if (a === "claim") return claimPos(p);
   if (a === "swap") return swapPos(p);
   if (a === "reenter") return reenterPos(p);
+  if (a === "flip") return flipPos(p);
   if (a === "auto") return openAuto(p);
   if (a === "depth") return toggleDepth(p.id);
   if (a === "resume") return resumeAuto(p.id);
@@ -1250,6 +1412,8 @@ $("#positions tbody").addEventListener("click", onPfClick);
 $("#pfCards").addEventListener("click", onPfClick);
 $("#cleanupBtn").onclick = () => cleanupWallet($("#cleanupBtn"));
 $("#cleanupBtn2").onclick = () => cleanupWallet($("#cleanupBtn2"));
+$("#reviewBtn").onclick = () => openReview();
+$("#reviewBtn2").onclick = () => openReview();
 $("#loadWallet").onclick = () => loadPortfolio(true);
 $("#wallet").addEventListener("keydown", e => { if (e.key === "Enter") loadPortfolio(true); });
 document.querySelectorAll("#bottomnav button").forEach(b => b.onclick = () => {
@@ -1262,6 +1426,7 @@ document.querySelectorAll("#bottomnav button").forEach(b => b.onclick = () => {
 
 (async function init() {
   window.__elyStarted = true;
+  activity.load();
   await store.pull();
   state.win = store.get("win", "1h");
   document.querySelectorAll("#win button").forEach(x => x.classList.toggle("on", x.dataset.w === state.win));

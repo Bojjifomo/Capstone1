@@ -1,6 +1,6 @@
 // Open a quote-only ladder below the price. v4 pool id (32 bytes) or v3 pool address (20 bytes).
 //   node open_ladder.mjs --pool 0x.. --usd 400 [--hypeusd 75] --slices 5 --top 0 --bottom 60 [--plan | --dry-run --owner 0x..]
-import { args, done, fail, withRead, tradeProvider, loadSigner, describePool, slot0, quoteSide, quoteSymbol, decimalsOf,
+import { args, done, fail, progress, withRead, tradeProvider, loadSigner, describePool, slot0, quoteSide, quoteSymbol, decimalsOf,
   balanceOf, planLadder, openCalldataV4, openCalldataV3, approvalTxs, erc20Approval, sendTx, deadline, mintedIds,
   POSITION_MANAGER, ZERO, USDC, WHYPE, GAS_RESERVE, ethers } from "./lib.mjs";
 
@@ -53,6 +53,7 @@ try {
   if (bal < total + reserve) {
     throw new Error(`wallet holds ${Number(bal) / 10 ** dec} ${native ? "HYPE" : quoteSymbol(quote)}, ladder needs ${Number(total + reserve) / 10 ** dec}`);
   }
+  progress(`buka ladder ${plan.slices.length} slice, ${(Number(total) / 10 ** dec).toPrecision(5)} ${quoteSymbol(quote)}`);
   const steps = [];
   const spender = desc.manager;
   const appr = native ? [] : (desc.dex === "v4"

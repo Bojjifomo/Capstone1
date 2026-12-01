@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import auto, chain, depth, filters, groups, node, pools, portfolio, settings, tight
+from . import auto, chain, depth, feed, filters, groups, journal, lptape, narrative, node, pools, portfolio, settings, tight
 from .cli import DATA, append, env_report, load_config, load_env, make_index, notify, practice_mode
 
 STATIC = Path(__file__).resolve().parent / "web"
@@ -278,15 +278,34 @@ def _key_args(pool: str) -> list[str]:
         return []
 
 
-def run_trade(script: str, args: list[str], wallet: str, timeout: int = 600, pool: str | None = None) -> dict:
+def run_trade(script: str, args: list[str], wallet: str, timeout: int = 600, pool: str | None = None,
+              title: str | None = None, symbol: str | None = None, auto_: bool = False, kind: str | None = None) -> dict:
+    """Run an executor script for this wallet. Each run is one 📡 activity; its steps stream in as they happen."""
     args = list(args) + (_key_args(pool) if pool else [])
     if practice_mode():
         args += ["--dry-run", "--owner", wallet]
+    act = feed.start(kind or script.replace(".mjs", ""), title or script, symbol, auto_, practice_mode())
+    if _trade_lock.locked():
+        feed.step(act, "nunggu transaksi lain selesai (satu wallet, satu antrean)")
     with _trade_lock:
-        res = node.run(script, args, timeout=timeout)
+        res = node.run(script, args, timeout=timeout, on_progress=lambda p: feed.step(act, p.get("msg"), hash=p.get("hash")))
     res["practice"] = practice_mode()
+    res["activity"] = act["id"]
+    feed.finish(act, res)
     _drop_pf_cache()
     return res
+
+
+def _entry_snapshot(pool: str) -> dict | None:
+    """The pool's entry check at the moment a position is opened, kept with it for 📊 Review."""
+    r = _snapshot_row(str(pool or "").lower())
+    if not r:
+        return None
+    v = r.get("verdict") or {}
+    return {"level": v.get("level"), "gatesFailed": v.get("gatesFailed") or [], "flags": v.get("flags") or [],
+            "feePace24h": r.get("feePace24h"), "chg1h": (r.get("chg") or {}).get("1h"), "ageHours": r.get("ageHours"),
+            "volMcap24h": r.get("volMcap24h"), "tvlUsd": r.get("tvlUsd"), "mcapUsd": r.get("mcapUsd"),
+            "clone": bool(r.get("clone")), "at": time.time()}
 
 
 def _register(res: dict, kind: str, ids=None, **meta) -> str | None:
@@ -364,7 +383,8 @@ def retry_sells(cfg: dict, wallet: str) -> None:
         todo = {k: v for k, v in leftovers().items() if v.get("status") == "selling"}
     for k, v in todo.items():
         args = ["--pool", v["pool"], "--amount", str(v["amount"]), "--cap-balance", "--maxloss", str(cfg["trade"]["maxLossPct"])]
-        res = run_trade("swap.mjs", args, wallet, 300, pool=v["pool"])
+        res = run_trade("swap.mjs", args, wallet, 300, pool=v["pool"], kind="sell", auto_=True, symbol=v.get("symbol"),
+                        title=f"Jual sisa {v.get('symbol') or 'token'} (coba {int(v.get('tries') or 0) + 1}/{SELL_TRIES})")
         tries = int(v.get("tries") or 0) + 1
         ok = bool(res.get("ok"))
         with _left_lock:
@@ -394,33 +414,71 @@ def retry_sells(cfg: dict, wallet: str) -> None:
             notify(f"{'✅' if status == 'done' else '❌'} {v.get('symbol')}: {msg}")
 
 
-def do_exit(row: dict, wallet: str, cfg: dict) -> dict:
+def _journal(row: dict, res: dict, how: str, auto_: bool) -> None:
+    """A real close (not practice, not a no-op) goes into the journal for 📊 Review."""
+    if not res.get("ok") or res.get("dryRun") or res.get("noop") or res.get("notReady"):
+        return
+    try:
+        journal.record(DATA, row, how, auto_, res.get("newId"))
+    except Exception as exc:
+        print(f"[journal] {exc}", file=sys.stderr, flush=True)
+
+
+def _carry(row: dict) -> dict:
+    """What a re-entry or a flip hands to the next position: the deposit basis, the chain and its entry check."""
+    basis = row["depositUsd"] / row["quoteUsd"] if row.get("depositUsd") and row.get("quoteUsd") else None
+    return {"depositQuote": basis, "rebalances": int(row.get("rebalances") or 0) + 1, "originAt": row.get("openedAt"),
+            "origin": row.get("origin") or row.get("id"), "entry": row.get("entry")}
+
+
+def do_flip(row: dict, wallet: str, to: str, auto_: bool = False) -> dict:
+    """Bid-ask flip: close and re-open on the other side of the price without selling (see auto.py)."""
+    args = ["--pool", row["pool"], "--ids", _ids(row), "--flip", to, "--same"]
+    res = run_trade("reenter.mjs", args, wallet, 900, pool=row["pool"], kind="flip", auto_=auto_, symbol=row.get("symbol"),
+                    title=f"Flip {row.get('symbol')} → {to}")
+    if res.get("ok") and not res.get("dryRun"):
+        kind = "ask" if to == "ask" else ("ladder" if row.get("posCount", 1) > 1 else "range")
+        res["newId"] = _register(res, kind, **_carry(row))
+    elif not res.get("ok") and not res.get("notReady"):
+        res["sent"] = any(x.get("hash") for x in res.get("steps") or [])
+    _journal(row, res, "flip", auto_)
+    if res.get("ok") and not res.get("dryRun"):
+        append("flips.jsonl", {"ts": _now_iso(), "id": row["id"], "pool": row["pool"], "symbol": row.get("symbol"), "to": to,
+                               "auto": auto_, "newId": res.get("newId"), "pnlUsd": row.get("pnlUsd")})
+    return res
+
+
+def do_exit(row: dict, wallet: str, cfg: dict, auto_: bool = False) -> dict:
     """Close every NFT of the position and sell the token back to the quote.
 
     A close that went through with the token unsold counts as done for the position: the
     sale is queued and retried, so an auto rule does not stop on it.
     """
     args = ["--pool", row["pool"], "--ids", _ids(row), "--maxloss", str(cfg["trade"]["maxLossPct"])]
-    res = run_trade("reenter.mjs", args, wallet, 900, pool=row["pool"])
+    res = run_trade("reenter.mjs", args, wallet, 900, pool=row["pool"], kind="closeswap", auto_=auto_,
+                    symbol=row.get("symbol"), title=f"Close + swap {row.get('symbol')}")
     if not res.get("ok") and queue_leftover(res, row):
         res.update(ok=True, note=f"closed; token belum kejual, dicoba lagi tiap cek (maks {SELL_TRIES}x)")
+    _journal(row, res, "closeswap", auto_)
     return res
 
 
-def do_reentry(row: dict, wallet: str, cfg: dict) -> dict:
+def do_reentry(row: dict, wallet: str, cfg: dict, auto_: bool = False) -> dict:
     """Close, sell the token, re-open the same shape (same widths, quote-only) at the current price.
 
     The deposit basis is carried to the new position, so its PnL spans every re-entry.
     """
     args = ["--pool", row["pool"], "--ids", _ids(row), "--maxloss", str(cfg["trade"]["maxLossPct"]), "--reopen", "--same"]
-    res = run_trade("reenter.mjs", args, wallet, 900, pool=row["pool"])
+    res = run_trade("reenter.mjs", args, wallet, 900, pool=row["pool"], kind="reentry", auto_=auto_,
+                    symbol=row.get("symbol"), title=f"Re-entry {row.get('symbol')}")
     queue_leftover(res, row)
-    if res.get("ok") and not res.get("dryRun"):
-        basis = row["depositUsd"] / row["quoteUsd"] if row.get("depositUsd") and row.get("quoteUsd") else res.get("reopenedQuote")
-        res["newId"] = _register(res, "ladder" if row.get("posCount", 1) > 1 else "range", depositQuote=basis,
-                                 rebalances=int(row.get("rebalances") or 0) + 1, originAt=row.get("openedAt"))
+    if res.get("ok") and not res.get("dryRun") and not res.get("noop"):
+        carry = _carry(row)
+        carry["depositQuote"] = carry["depositQuote"] or res.get("reopenedQuote")
+        res["newId"] = _register(res, "ladder" if row.get("posCount", 1) > 1 else "range", **carry)
     elif not res.get("ok"):
         res["sent"] = any(x.get("hash") for x in res.get("steps") or [])
+    _journal(row, res, "reentry", auto_)
     return res
 
 
@@ -433,9 +491,11 @@ def auto_once(cfg: dict, wallet: str) -> list[dict]:
 
     def execute(action, rule, row, decision):
         if action == "exit":
-            res = do_exit(row, wallet, cfg)
+            res = do_exit(row, wallet, cfg, auto_=True)
+        elif action == "flip":
+            res = do_flip(row, wallet, decision["to"], auto_=True)
         else:
-            res = do_reentry(row, wallet, cfg)
+            res = do_reentry(row, wallet, cfg, auto_=True)
         append("closes.jsonl", {"ts": _now_iso(), "source": "auto", "id": row["id"], "pool": row["pool"],
                                 "symbol": row["symbol"], "ids": _ids(row), "rule": f"{action}: {decision['reason']}",
                                 "pnlPct": row.get("pnlPct"), "ok": res.get("ok"), "error": res.get("error"),
@@ -697,6 +757,33 @@ class Handler(BaseHTTPRequestHandler):
                 if not (wallet.startswith("0x") and len(wallet) == 42):
                     return self._json({"error": "wallet address 0x… (42 karakter)"}, 400)
                 return self._json(_pf_view(portfolio_of(wallet, q.get("force") == "1")))
+            if u.path == "/api/narrative":
+                return self._json({"ok": True, "result": narrative.cached(q.get("mint") or ""),
+                                   "claudeCode": bool(narrative.find_claude())})
+            if u.path == "/api/lptape":
+                pid = (q.get("pool") or "").lower()
+                row = _snapshot_row(pid) or next((r for r in STATE["book"].search(pid) if r["pool"] == pid), None)
+                if not row:
+                    return self._json({"error": "pool ini belum ada di snapshot"}, 400)
+                hours = max(0.5, min(24.0, float(q.get("hours") or 6)))
+                tw = node.trade_wallet() if node.key_configured() else {}
+                if STATE.get("tape") is None:
+                    STATE["tape"] = lptape.Tape(DATA)
+                return self._json(STATE["tape"].pool(row, STATE["ix"], hours=hours, me=tw.get("address")))
+            if u.path == "/api/activity":
+                return self._json(feed.recent())
+            if u.path == "/api/review":
+                days = float(q.get("days") or 0) or None
+                return self._json(journal.review(journal.load(DATA), days))
+            if u.path == "/api/journal.csv":
+                body = journal.to_csv(journal.load(DATA)).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", f'attachment; filename="elysium_journal_{datetime.now():%Y%m%d}.csv"')
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if u.path == "/api/depth":
                 try:
                     return self._json(depth_of((q.get("wallet") or "").strip(), q.get("id") or ""))
@@ -783,6 +870,20 @@ class Handler(BaseHTTPRequestHandler):
             why = self._trade_refused(body)
             if why:
                 return self._json({"ok": False, "error": why}, 403)
+            if self.path == "/api/narrative":
+                mint = str(body.get("mint") or "").lower()
+                if not (mint.startswith("0x") and len(mint) == 42):
+                    return self._json({"ok": False, "error": "alamat token 0x… (42 karakter)"}, 400)
+                row = next((r for r in (pool_rows().get("rows") or []) if r.get("token") == mint), {}) if not body.get("pool") else (_snapshot_row(str(body["pool"]).lower()) or {})
+                extra = {"mcapUsd": row.get("mcapUsd"), "priceChg1h": (row.get("chg") or {}).get("1h"),
+                         "priceChg24h": (row.get("chg") or {}).get("24h"), "vol24hUsd": (row.get("vol") or {}).get("24h")}
+                act = feed.start("narrative", f"Riset narasi {body.get('symbol') or mint[:8]}", body.get("symbol"))
+                feed.step(act, "Claude Code riset di web (±1–3 menit)")
+                res = narrative.research(mint, str(body.get("symbol") or ""), self.cfg, pool=body.get("pool"),
+                                         extra={k: v for k, v in extra.items() if v is not None}, force=bool(body.get("force")))
+                feed.step(act, f"selesai: {res.get('tag') or '?'}" if res.get("ok") else f"gagal: {res.get('error', '')[:160]}")
+                feed.finish(act, {"ok": res.get("ok"), "error": res.get("error")})
+                return self._json(res)
             if self.path == "/api/watchlist":
                 return self._json({"ok": True, "rows": watch_set(str(body["pool"]), str(body.get("symbol") or ""), bool(body.get("on")))})
             if self.path == "/api/settings":
@@ -835,8 +936,9 @@ class Handler(BaseHTTPRequestHandler):
                 slip = auto.clean_global({"slippageBps": body.get("slippageBps")}, store.view()["global"])["slippageBps"]
                 args = ["--mode", "open", "--pool", pool, "--usd", str(usd), "--quote-usd", str(quote_usd),
                         "--width", f"{width:g}", "--slippage-bps", str(slip)]
-                res = run_trade("tight.mjs", args, wallet, 600, pool=pool)
-                gid = _register(res, "tight", depositQuote=res.get("depositQuote"), widthPct=width)
+                res = run_trade("tight.mjs", args, wallet, 600, pool=pool, kind="open", symbol=body.get("symbol") or row.get("symbol"),
+                                title=f"Buka tight {body.get('symbol') or row.get('symbol') or ''} ${usd:,.0f}")
+                gid = _register(res, "tight", depositQuote=res.get("depositQuote"), widthPct=width, entry=_entry_snapshot(pool))
                 res["id"] = gid
                 rule = auto.clean_rule(body.get("rule") or {})
                 if gid and not auto.is_empty(rule):
@@ -858,6 +960,20 @@ class Handler(BaseHTTPRequestHandler):
                                         "ids": _ids(row), "rule": "reenter", "newId": res.get("newId"),
                                         **{k: res.get(k) for k in ("ok", "error", "step", "practice", "sent")}})
                 return self._json(res)
+            if self.path == "/api/trade/flip":
+                row = _find_row(wallet, str(body["id"]), force=True)
+                if row is None:
+                    return self._json({"ok": False, "error": "posisi tidak ketemu (refresh portfolio)"}, 400)
+                to = "bid" if row.get("kind") == "ask" else "ask"
+                if row.get("hooked") or row.get("dynamicFee"):
+                    return self._json({"ok": False, "error": "pool ber-hook / fee dinamis: flip tidak didukung"}, 400)
+                res = do_flip(row, wallet, to)
+                if res.get("newId"):
+                    store.move(row["id"], res["newId"], {"lastFire": time.time(), "flipReady": None, "flipNotified": None})
+                append("closes.jsonl", {"ts": _now_iso(), "source": "web", "id": row["id"], "pool": row["pool"], "symbol": row["symbol"],
+                                        "ids": _ids(row), "rule": f"flip → {to}", "newId": res.get("newId"),
+                                        **{k: res.get(k) for k in ("ok", "error", "step", "practice", "sent", "notReady")}})
+                return self._json(res)
             if self.path == "/api/trade/closeswap":
                 row = _find_row(wallet, str(body["id"]), force=True)
                 if row is None:
@@ -874,9 +990,10 @@ class Handler(BaseHTTPRequestHandler):
                 args = node.ladder_args(pool, usd, int(body.get("slices") or pos["ladderSlices"]),
                                         float(body.get("top") if body.get("top") is not None else pos["rangeTopPct"]),
                                         float(body.get("bottom") or pos["rangeBottomPct"]), STATE["ix"].eth_usd())
-                res = run_trade("open_ladder.mjs", args, wallet, pool=pool)
+                res = run_trade("open_ladder.mjs", args, wallet, pool=pool, kind="open", symbol=body.get("symbol"),
+                                title=f"Buka ladder {body.get('symbol') or ''} ${usd:,.0f}")
                 plan = res.get("plan") or {}
-                res["id"] = _register(res, "ladder", depositQuote=plan.get("total"))
+                res["id"] = _register(res, "ladder", depositQuote=plan.get("total"), entry=_entry_snapshot(pool))
                 append("decisions.jsonl", {"ts": _now_iso(), "source": "web", "pool": body.get("pool"), "symbol": body.get("symbol"),
                                            "decision": "enter", "sizeUsd": usd, "override": bool(body.get("override")),
                                            "practice": res.get("practice"), "positions": res.get("positions"), "ok": res.get("ok"),
@@ -886,7 +1003,12 @@ class Handler(BaseHTTPRequestHandler):
                 ids = [str(int(x)) for x in body["ids"]]
                 claim = self.path.endswith("claim")
                 pool = str(body.get("pool") or "")
-                res = run_trade("close.mjs", ["--pool", pool, "--ids", ",".join(ids)] + (["--claim"] if claim else []), wallet, 300, pool=pool)
+                row = _find_row(wallet, str(body["id"])) if body.get("id") and not claim else None
+                res = run_trade("close.mjs", ["--pool", pool, "--ids", ",".join(ids)] + (["--claim"] if claim else []), wallet, 300, pool=pool,
+                                kind="claim" if claim else "close", symbol=body.get("symbol"),
+                                title=f"{'Claim fee' if claim else 'Close'} {body.get('symbol') or ''}")
+                if row is not None and sorted(ids) == sorted(str(p["tokenId"]) for p in row["positions"]):
+                    _journal(row, res, "close", False)
                 append("closes.jsonl", {"ts": _now_iso(), "source": "web", "id": body.get("id"), "pool": body.get("pool"), "symbol": body.get("symbol"),
                                         "ids": ids, "rule": "claim" if claim else (body.get("rule") or "close"),
                                         **{k: res.get(k) for k in ("ok", "error", "hash", "practice")}})
@@ -895,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
                 lst = cleanup_list(wallet)
                 args = ["--tokens", json.dumps(lst), "--minusd", str(float(body.get("minusd") or 1)),
                         "--maxloss", str(float(body.get("maxloss") or cfg["trade"]["maxLossPct"]))]
-                res = run_trade("cleanup.mjs", args, wallet, 900)
+                res = run_trade("cleanup.mjs", args, wallet, 900, kind="cleanup", title="Cleanup: jual sisa token")
                 append("closes.jsonl", {"ts": _now_iso(), "source": "web", "rule": "cleanup", **{k: res.get(k) for k in ("ok", "error", "tokens", "practice")}})
                 return self._json(res)
         except ClientGone:

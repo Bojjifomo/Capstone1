@@ -16,6 +16,16 @@ Guard rails, all in data/auto.json and editable from the page:
   maxNotionalUsd positions worth more than this are left alone
   paused         stops everything
 
+Bid-ask flip (from DLMM Flip Terminal), per rule: off / alert / auto.
+  bid  = what this terminal opens (quote-only). The price falls through the whole of it, so it holds
+         only token: flip = close and re-open that token, unsold, as the same shape just ABOVE the price.
+  ask  = such a token-only position. The price runs up through it, so it holds only quote again:
+         flip = close and re-open the quote as the same shape just BELOW the price.
+  The same hold time, cooldown and daily cap as the range actions. While flip is on it replaces the
+  "below" action of a bid; an ask only ever flips back (its resting place is below the price).
+  alert = say so once and show the button; auto = send it. An ask left below the price for
+  staleAskHours is reported once (no fees down there).
+
 A step that fails before anything was sent is retried after the cooldown, three times.
 A cycle that stopped half way (close went through, swap or mint did not) is never retried:
 the rule goes to "attention" and waits for you.
@@ -31,6 +41,7 @@ from pathlib import Path
 FILE = "auto.json"
 LOG = "auto_log.jsonl"
 ACTIONS = ("hold", "reentry", "close")
+FLIP_MODES = ("off", "alert", "auto")
 _ALIAS = {"rebalance": "reentry"}      # rules saved before re-entry replaced the two-sided rebalance
 MAX_FAILS = 3
 
@@ -41,6 +52,7 @@ DEFAULT_GLOBAL = {
     "maxPerDay": 6,
     "maxNotionalUsd": 2000.0,
     "slippageBps": 100,
+    "staleAskHours": 12,
 }
 _LIMITS = {
     "holdSec": (0, 86400, int),
@@ -48,6 +60,7 @@ _LIMITS = {
     "maxPerDay": (0, 96, int),
     "maxNotionalUsd": (1.0, 1_000_000.0, float),
     "slippageBps": (1, 1000, int),
+    "staleAskHours": (1, 720, float),
 }
 
 
@@ -90,11 +103,13 @@ def clean_rule(body: dict) -> dict:
         "tp": _pct(body.get("tp"), 0.1, 1000.0),
         "sl": -abs(sl) if sl else None,
         "above": side(body.get("above")), "below": side(body.get("below")),
+        "flip": body.get("flip") if body.get("flip") in FLIP_MODES else "off",
     }
 
 
 def is_empty(rule: dict) -> bool:
-    return not rule.get("tp") and not rule.get("sl") and rule.get("above", "hold") == "hold" and rule.get("below", "hold") == "hold"
+    return (not rule.get("tp") and not rule.get("sl") and rule.get("above", "hold") == "hold"
+            and rule.get("below", "hold") == "hold" and rule.get("flip", "off") == "off")
 
 
 def _day(now: float) -> str:
@@ -132,10 +147,30 @@ def decide(rule: dict, row: dict, g: dict, now: float) -> dict:
     if rule.get("sl") and pnl is not None and pnl <= rule["sl"]:
         return out("exit", f"stop loss: PnL {pnl:+.2f}% ≤ {rule['sl']:g}%", trigger="sl")
     side = row.get("state")
+    flip = rule.get("flip") or "off"
+    ask = row.get("kind") == "ask"
     if side not in ("above", "below"):
-        patch["outSince"] = None
+        patch.update(outSince=None, flipNotified=None, askOutSince=None)
         return out("none", "di dalam range")
-    want = _ALIAS.get(rule.get(side, "hold"), rule.get(side, "hold"))
+    if ask and side == "below":
+        # an ask rests below the price: waiting for it, not crossed. Report it once when it waits too long.
+        patch["outSince"] = None
+        since = rule.get("askOutSince")
+        since = now if since is None else since
+        patch["askOutSince"] = since
+        hours = (now - since) / 3600
+        if hours >= g["staleAskHours"] and not rule.get("staleNotified"):
+            patch["staleNotified"] = True
+            return out("notify", f"🧊 ask {hours:.0f} jam di atas harga tanpa fee: pertimbangkan Close+swap", trigger="stale")
+        return out("none", f"ask: pegang token, nunggu harga naik masuk range ({hours:.1f} jam)")
+    patch.update(askOutSince=None, staleNotified=None)
+    if flip != "off" and ((not ask and side == "below") or (ask and side == "above")):
+        want = "flip"
+    elif ask:
+        patch["outSince"] = None
+        return out("none", "ask ketembus ke atas: flip mati, diam")
+    else:
+        want = _ALIAS.get(rule.get(side, "hold"), rule.get(side, "hold"))
     if want == "hold":
         patch["outSince"] = None
         return out("none", f"di luar range ({'atas' if side == 'above' else 'bawah'}), rule-nya diam")
@@ -161,6 +196,16 @@ def decide(rule: dict, row: dict, g: dict, now: float) -> dict:
     if value > g["maxNotionalUsd"]:
         return out("none", f"nilai ${value:,.0f} di atas batas auto ${g['maxNotionalUsd']:,.0f}")
     where = "naik lewat atas range" if side == "above" else "turun lewat bawah range"
+    if want == "flip":
+        to = "bid" if ask else "ask"
+        what = (f"harga {where}: flip ke ask (token dibuka lagi di atas harga, nggak dijual)" if to == "ask"
+                else f"harga {where}: flip ke bid (quote dibuka lagi di bawah harga)")
+        if flip == "alert":
+            if rule.get("flipNotified"):
+                return out("none", f"flip ke {to} siap: tekan tombol Flip")
+            patch["flipNotified"] = True
+            return out("notify", f"{what}. Mode alert: tekan Flip → {to} di Portfolio", trigger="flip", to=to)
+        return out("flip", what, trigger="range", to=to)
     if want == "close":
         return out("exit", f"harga {where}: close + swap", trigger="range")
     return out("reentry", f"harga {where}: re-entry, range sama di harga sekarang", trigger="range")
@@ -249,8 +294,10 @@ class Store:
             rule = d["rules"].pop(old, None)
             if rule is None:
                 return
-            rule.update(patch)
-            for k in ("outSince", "outSide"):
+            rule.update({k: v for k, v in patch.items() if v is not None})
+            for k in [k for k, v in patch.items() if v is None]:
+                rule.pop(k, None)
+            for k in ("outSince", "outSide", "askOutSince", "staleNotified"):
                 rule.pop(k, None)
             d["rules"][new] = rule
             self._write(d)
@@ -333,6 +380,12 @@ def run_once(store: Store, rows: list[dict], partial: bool, now: float, execute,
         rule = store.patch(gid, d["patch"]) or rule
         if d["action"] == "none":
             continue
+        if d["action"] == "notify":
+            store.patch(gid, {"msg": d["reason"], **({"flipReady": d.get("to")} if d.get("to") else {})})
+            store.log({"ts": now, "id": gid, "symbol": row.get("symbol"), "kind": "alert", "reason": d["reason"]})
+            say(f"🔔 {row.get('symbol') or gid}: {d['reason']}")
+            done.append({"id": gid, "ok": True, "action": "notify", "msg": d["reason"]})
+            continue
         sym = row.get("symbol") or gid
         store.patch(gid, {"status": "running", "msg": d["reason"]})
         store.log({"ts": now, "id": gid, "symbol": sym, "kind": "fire", "action": d["action"], "reason": d["reason"]})
@@ -341,6 +394,9 @@ def run_once(store: Store, rows: list[dict], partial: bool, now: float, execute,
             res = execute(d["action"], rule, row, d) or {}
         except Exception as exc:                      # the executor bridge itself broke
             res = {"ok": False, "error": str(exc)[:240]}
+        if res.get("notReady"):                             # on chain it is not crossed yet: wait, count nothing
+            store.patch(gid, {"status": "armed", "msg": res.get("error") or "belum ketembus on-chain, nunggu", "outSince": None})
+            continue
         if res.get("ok") and res.get("noop"):             # nothing to do, nothing sent, nothing counted
             store.patch(gid, {"status": "armed", "msg": "range sudah tepat di samping harga, tidak ada yang diubah", "outSince": None})
             continue
@@ -367,19 +423,20 @@ def run_once(store: Store, rows: list[dict], partial: bool, now: float, execute,
             msg = "simulasi close lolos (practice, tidak ada yang dikirim)" if dry else "closed + swapped"
             store.patch(gid, {**fired, "status": "done", "msg": msg, "fails": 0})
         elif dry:
-            msg = "simulasi re-entry lolos (practice, tidak ada yang dikirim)"
+            what = f"flip ke {d.get('to')}" if d["action"] == "flip" else "re-entry"
+            msg = f"simulasi {what} lolos (practice, tidak ada yang dikirim)"
             store.patch(gid, {**fired, "status": "armed", "msg": msg, "fails": 0, "outSince": None})
         else:
             n = int(rule.get("count") or 0) + 1
-            msg = f"re-entry #{n} selesai"
-            patch = {**fired, "status": "armed", "msg": msg, "fails": 0, "count": n}
+            msg = f"flip ke {d.get('to')} #{n} selesai" if d["action"] == "flip" else f"re-entry #{n} selesai"
+            patch = {**fired, "status": "armed", "msg": msg, "fails": 0, "count": n, "flipReady": None, "flipNotified": None}
             if res.get("newId") and res["newId"] != gid:
                 store.move(gid, res["newId"], patch)
             elif res.get("newId"):
                 store.patch(gid, {**patch, "outSince": None})
             else:
                 store.patch(gid, {**patch, "status": "attention",
-                                  "msg": "re-entry terkirim tapi posisi baru tidak kebaca. Cek portfolio."})
+                                  "msg": "posisi baru terkirim tapi tidak kebaca. Cek portfolio."})
         store.log({"ts": now, "id": gid, "symbol": sym, "kind": "simulated" if dry else "done", "action": d["action"],
                    "newId": res.get("newId"), "hash": res.get("hash")})
         say(f"✅ AUTO {sym}: {msg}")

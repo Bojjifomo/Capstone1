@@ -1,6 +1,6 @@
 // Sell leftover tokens (from ladders) back to the pool's quote. USDC, HYPE and WHYPE are never sold.
 //   node cleanup.mjs --tokens '[{"token":"0x..","pool":"0x..","valueUsd":12}]' [--minusd 1] [--maxloss 5] [--dry-run --owner 0x..]
-import { args, done, fail, tradeProvider, loadSigner, balanceOf, USDC, WHYPE, ZERO } from "./lib.mjs";
+import { args, done, fail, progress, tradeProvider, loadSigner, balanceOf, USDC, WHYPE, ZERO } from "./lib.mjs";
 import { sellToken } from "./swap.mjs";
 
 const a = args();
@@ -19,6 +19,7 @@ try {
     try {
       const bal = await balanceOf(signer ? signer.provider : tradeProvider(), tok, owner);
       if (bal === 0n) { res.push({ token: tok, symbol: t.symbol, status: "empty" }); continue; }
+      progress(`jual ${t.symbol || tok.slice(0, 8)}`);
       const s = await sellToken({ signer, owner, pool: String(t.pool), amount: bal, maxLossPct: Number(a.maxloss || 5), dry });
       res.push({ token: tok, symbol: t.symbol, status: dry ? "would sell" : "sold", hash: s.hash, received: s.received, note: s.note });
     } catch (e) { res.push({ token: tok, symbol: t.symbol, status: "failed: " + String(e.message || e).slice(0, 160) }); }

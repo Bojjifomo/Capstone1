@@ -2,7 +2,7 @@
 //   node swap.mjs --pool 0x.. --amount <raw|all> [--maxloss 5] [--dry-run --owner 0x..]
 // minOut = pool price x (1 - fee) x (1 - maxloss). A worse sale reverts in simulation and is not sent.
 import { pathToFileURL } from "node:url";
-import { args, done, fail, tradeProvider, loadSigner, describePool, slot0, quoteSide, balanceOf, approvalTxs, erc20Approval,
+import { args, done, fail, progress, tradeProvider, loadSigner, describePool, slot0, quoteSide, balanceOf, approvalTxs, erc20Approval,
   receivedFromLogs, nativeDelta,
   swapCalldataV4, swapCalldataV3Router, swapCalldataV3Universal, sendTx, deadline, minOutFor, v3LpFee,
   UNIVERSAL_ROUTER, ZERO } from "./lib.mjs";
@@ -70,6 +70,7 @@ export async function swapInPool({ signer, owner, desc, zeroForOne, amount, maxL
       throw new Error(`${label}: semua ukuran jatuh > ${maxLossPct}% di bawah harga pool (pool terlalu tipis), token tetap di wallet`);
     }
     sell = lo;
+    progress(`jual sebagian: ${Number(sell * 1000n / amount) / 10}% (sisanya bakal jatuh > ${maxLossPct}% di bawah harga pool)`);
     r = await sendTx(signer, { ...build(sell), label: `${label} (sebagian)` }, { dryRun: dry, from: owner, retries: 2 });
   }
   steps.push(r);
