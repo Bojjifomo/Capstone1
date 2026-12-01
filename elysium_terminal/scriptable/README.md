@@ -8,7 +8,7 @@ Dua script [Scriptable](https://scriptable.app) yang mirip **RH Pool** dan **RH 
 | Script | Isi |
 | --- | --- |
 | **Elysium Pool** | Pool Uniswap v4 + v3 (ElysiumSwap dan Uniswap) yang quote-nya USDC, diurutkan dari fee per hari ÷ TVL, plus ENTRY CHECK `OPEN / CAREFUL / WAIT / SKIP` dengan aturan yang sama dengan terminal. Tap baris buat lihat alasannya + DexScreener. |
-| **Elysium Portfolio** | Posisi LP satu wallet: nilai, fee belum di-claim, PnL, in range / di atas / di bawah, posisi harga di range, mcap batas range. Ada notifikasi iPhone kalau posisi keluar range atau balik masuk. |
+| **Elysium Portfolio** | Total portfolio (net worth = posisi + fee belum claim + USDC nganggur + HYPE + sisa token), lalu posisi LP satu wallet: nilai, fee belum di-claim, PnL, fee %/hari, umur, in range / di atas / di bawah, posisi harga di range, mcap batas range. Ada notifikasi iPhone kalau posisi keluar range atau balik masuk. |
 
 ## Pasang
 

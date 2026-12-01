@@ -240,7 +240,7 @@ const hhmm = t => { const d = new Date(t); return String(d.getHours()).padStart(
 
 const COLORS = {
   bg0: "#11131A", bg1: "#07080C", text: "#E9EDF5", muted: "#8B93A7", faint: "#5B6274",
-  green: "#30D158", red: "#FF453A", amber: "#FFD60A", blue: "#64D2FF", accent: "#C3F53C",
+  green: "#30D158", red: "#FF453A", pink: "#FF375F", amber: "#FFD60A", blue: "#64D2FF", accent: "#C3F53C",
 };
 const col = k => new Color(COLORS[k] || k);
 function widgetBase(title) {

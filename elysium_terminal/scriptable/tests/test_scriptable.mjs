@@ -149,9 +149,15 @@ await test("widgets build for every size", async () => {
     const w = env.exposed.buildWidget({ rows, at: Date.now() }, { hype: false, passOnly: false });
     assert.match(widgetHtml(w, fam), /TKN/);
     const p = await runScript(PF, { fetchImpl: noNet, runsInWidget: true, widgetFamily: fam, expose: ["buildWidget"] });
-    const row = { id: "v4-1", pool: "0xp", symbol: "TKN", quoteSymbol: "USDC", posCount: 3, state: "below", rangePct: -5, valueUsd: 90, pnlPct: -12, pnlUsd: -12 };
-    const pw = p.exposed.buildWidget({ wallet: "0x915a96035a5bb6ae796b50520e9d20e8b015067d", at: Date.now(), rows: [row], valueUsd: 90, pnlUsd: -12, pnlPct: -12, feesUsd: 1, walletUsd: 5 });
-    assert.match(widgetHtml(pw, fam), /OOR/);
+    const row = { id: "v4-1", pool: "0xp", symbol: "TKN", quoteSymbol: "USDC", posCount: 3, state: "below", rangePct: -5, valueUsd: 90, pnlPct: -12, pnlUsd: -12,
+      feesUsd: 1, feePctDay: 0.5, ageHours: 30 };
+    const pw = p.exposed.buildWidget({ wallet: "0x915a96035a5bb6ae796b50520e9d20e8b015067d", at: Date.now(), rows: [row], valueUsd: 90, pnlUsd: -12, pnlPct: -12,
+      feesUsd: 1, walletUsd: 5, leftoverUsd: 2, netWorthUsd: 98, inRange: 0, nfts: 3, balances: { usdc: 5, hype: 0.01, whype: 0 } });
+    const html = widgetHtml(pw, fam);
+    assert.match(html, /NET WORTH/);
+    assert.match(html, /\$98\.00/);
+    assert.match(html, /0\/1/);
+    if (fam === "large") { assert.match(html, /FEE%\/D/); assert.match(html, /1\.3d/); assert.match(html, /<svg/); }
   }
 });
 

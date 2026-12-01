@@ -12,7 +12,15 @@ export function makeEnv(opts = {}) {
   const keychain = new Map(Object.entries(opts.keychain || {}));
   const fetchImpl = opts.fetchImpl || ((u, o) => fetch(u, o));
 
-  class Color { constructor(hex) { this.hex = hex; } }
+  class Color { constructor(hex, alpha = 1) { this.hex = hex; this.alpha = alpha; } }
+  class Rect { constructor(x, y, w, h) { Object.assign(this, { x, y, width: w, height: h }); } }
+  class DrawContext {
+    constructor() { this.ops = []; this.fill = null; this.size = new Size(100, 100); }
+    setFillColor(c) { this.fill = c; }
+    fillRect(r) { this.ops.push({ rect: r, color: this.fill }); }
+    fillEllipse(r) { this.ops.push({ rect: r, color: this.fill, round: true }); }
+    getImage() { return { drawn: true, size: this.size, ops: this.ops.slice() }; }
+  }
   class Size { constructor(w, h) { this.width = w; this.height = h; } }
   class LinearGradient { constructor() { this.colors = []; this.locations = []; } }
   const Font = {};
@@ -23,10 +31,10 @@ export function makeEnv(opts = {}) {
   const node = (type, extra = {}) => ({ type, children: [], ...extra });
   function container(type) {
     const n = node(type, { layout: type === "widget" ? "v" : "h" });
-    n.addText = t => { const x = node("text", { text: String(t), font: Font.systemFont(14), textColor: null }); n.children.push(x); return x; };
+    n.addText = t => { const x = node("text", { text: String(t), font: Font.systemFont(14), textColor: null }); x.rightAlignText = () => { x.align = "right"; }; x.leftAlignText = () => { }; x.centerAlignText = () => { }; n.children.push(x); return x; };
     n.addStack = () => { const x = container("stack"); n.children.push(x); return x; };
     n.addSpacer = len => { n.children.push(node("spacer", { len: len === undefined ? null : len })); };
-    n.addImage = () => { const x = node("image"); n.children.push(x); return x; };
+    n.addImage = img => { const x = node("image", { img }); n.children.push(x); return x; };
     n.setPadding = (...p) => { n.padding = p; };
     n.layoutVertically = () => { n.layout = "v"; };
     n.layoutHorizontally = () => { n.layout = "h"; };
@@ -82,7 +90,7 @@ export function makeEnv(opts = {}) {
   FileManager.iCloud = FileManager.local;
   const Keychain = { contains: k => keychain.has(k), get: k => keychain.get(k), set: (k, v) => keychain.set(k, v), remove: k => keychain.delete(k) };
   const env = {
-    Color, Size, LinearGradient, Font, ListWidget, UITable, UITableRow, Alert, Request, Notification, FileManager, Keychain,
+    Color, Size, Rect, DrawContext, LinearGradient, Font, ListWidget, UITable, UITableRow, Alert, Request, Notification, FileManager, Keychain,
     Safari: { open: u => rec.opened.push(u) }, Pasteboard: { copy: s => rec.copied.push(s) },
     Script: { name: () => opts.name || "Elysium", setWidget: w => { rec.widget = w; }, complete: () => { } },
     config: { runsInWidget: !!opts.runsInWidget, runsInApp: !opts.runsInWidget, widgetFamily: opts.widgetFamily || (opts.runsInWidget ? "medium" : null) },
@@ -114,9 +122,14 @@ export function widgetHtml(w, family = "medium") {
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;");
   const draw = (n, axis) => {
     if (n.type === "spacer") return n.len === null ? `<div style="flex:1 1 0"></div>` : `<div style="flex:0 0 ${n.len}px"></div>`;
+    if (n.type === "image") {
+      const sz = n.imageSize || (n.img && n.img.size) || { width: 20, height: 20 };
+      const ops = ((n.img && n.img.ops) || []).map(o => `<rect x="${o.rect.x}" y="${o.rect.y}" width="${o.rect.width}" height="${o.rect.height}" fill="${o.color ? o.color.hex : "#fff"}" fill-opacity="${o.color ? o.color.alpha : 1}"/>`).join("");
+      return `<svg style="flex:0 0 auto" width="${sz.width}" height="${sz.height}" viewBox="0 0 ${n.img && n.img.size ? n.img.size.width : sz.width} ${n.img && n.img.size ? n.img.size.height : sz.height}">${ops}</svg>`;
+    }
     if (n.type === "text") {
       const f = n.font || {};
-      return `<div style="flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:${f.size}px;font-weight:${f.weight};${f.mono ? "font-family:ui-monospace,Menlo,monospace;" : ""}color:${n.textColor ? n.textColor.hex : "#fff"}">${esc(n.text)}</div>`;
+      return `<div style="flex:0 1 auto;min-width:0;${n.align === "right" ? "text-align:right;" : ""}white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:${f.size}px;font-weight:${f.weight};${f.mono ? "font-family:ui-monospace,Menlo,monospace;" : ""}color:${n.textColor ? n.textColor.hex : "#fff"}">${esc(n.text)}</div>`;
     }
     const v = n.layout === "v";
     const size = n.size && n.size.width ? `flex:0 0 ${n.size.width}px;width:${n.size.width}px;` : "";

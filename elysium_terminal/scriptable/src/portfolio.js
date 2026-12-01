@@ -222,9 +222,42 @@ async function load(wallet, inWidget) {
   };
   data.pnlPct = data.pnlUsd !== null && data.depositUsd ? data.pnlUsd / data.depositUsd * 100 : null;
   data.walletUsd = (bal.usdc || 0) + ((bal.hype || 0) + (bal.whype || 0)) * (hype || 0);
+  await addAges(rows, s);
+  // Leftover tokens in the wallet (sold-out ladders, flips): every token a position ever held,
+  // valued at the last price this script saw for it.
+  s.px = s.px || {};
+  for (const r of rows) if (r.priceUsd) s.px[r.token] = r.priceUsd;
+  const left = Object.keys(s.px).filter(t => t !== CHAIN.ZERO && t !== CHAIN.USDC && t !== CHAIN.WHYPE);
+  data.leftoverUsd = 0;
+  if (left.length) {
+    const r = await multicall(left.map(t => [t, sel("balanceOf(address)") + addrWord(wallet)]));
+    left.forEach((t, i) => { if (r[i]) data.leftoverUsd += Number(uint(words(r[i])[0])) / 10 ** ((s.meta[t] || {}).decimals ?? 18) * s.px[t]; });
+  }
+  data.netWorthUsd = (data.valueUsd || 0) + (data.feesUsd || 0) + data.walletUsd + data.leftoverUsd;
+  data.inRange = rows.filter(r => r.state === "in").length;
+  data.nfts = rows.reduce((a, r) => a + r.posCount, 0);
   data.changes = rangeChanges(s, rows);
   st.write(s);
   return data;
+}
+
+// Age from the mint block's timestamp (cached; one call per new block). Fee %/day = unclaimed
+// fees / deposit per day held, as the RH widget shows it.
+async function addAges(rows, s) {
+  s.blockTs = s.blockTs || {};
+  const need = [...new Set(rows.map(r => r.mintBlock).filter(b => b !== null && b !== undefined && !s.blockTs[b]))];
+  await Promise.all(need.slice(0, 40).map(async b => {
+    try { const blk = await rpc("eth_getBlockByNumber", ["0x" + Number(b).toString(16), false]); if (blk) s.blockTs[b] = parseInt(blk.timestamp, 16) * 1000; } catch (e) { }
+  }));
+  const live = new Set(rows.map(r => String(r.mintBlock)));
+  for (const b of Object.keys(s.blockTs)) if (!live.has(b)) delete s.blockTs[b];
+  const now = Date.now();
+  for (const r of rows) {
+    const t = r.mintBlock !== null && r.mintBlock !== undefined ? s.blockTs[r.mintBlock] : null;
+    r.openedAt = t || null;
+    r.ageHours = t ? (now - t) / 3.6e6 : null;
+    r.feePctDay = r.ageHours && r.ageHours > 0.05 && r.feesUsd !== null && r.depositUsd ? r.feesUsd / r.depositUsd * 100 / (r.ageHours / 24) : null;
+  }
 }
 
 function groupRow(list, fees, hype, supplies, meta) {
@@ -339,61 +372,152 @@ async function askWallet(current) {
 }
 
 // ----------------------------- widget ---------------------------------------
+// Large: the full sheet (net worth, totals, one line per position with a range bar), like the
+// RH Portfolio widget. Medium: totals + the top positions. Small: net worth + PnL.
+const money = (v, sign = false) => {
+  if (v === null || v === undefined || !isFinite(v)) return "--";
+  const a = Math.abs(v), s = v < 0 ? "-" : sign && v > 0 ? "+" : "";
+  return "$" + s + a.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+const ageText = h => h === null || h === undefined ? "--" : h < 1 ? Math.round(h * 60) + "m" : h < 24 ? h.toFixed(1) + "h" : (h / 24).toFixed(1) + "d";
+const pnlColor = v => v === null || v === undefined ? "muted" : v >= 0 ? "green" : "red";
+
+function rangeBar(r, w = 54, h = 14) {
+  const ctx = new DrawContext();
+  ctx.size = new Size(w, h);
+  ctx.opaque = false;
+  ctx.respectScreenScale = true;
+  const c = STATE_COLOR[r.state];
+  ctx.setFillColor(new Color(COLORS[c], 0.45));
+  ctx.fillRect(new Rect(0, h / 2 - 2, w, 4));
+  const pct = r.rangePct === null ? 50 : Math.max(0, Math.min(100, r.rangePct));
+  ctx.setFillColor(col(c));
+  ctx.fillRect(new Rect(Math.min(w - 3, Math.max(0, pct / 100 * w - 1.5)), 0, 3, h));
+  return ctx.getImage();
+}
+
+function cell(row, width, text, size, color, align = "right", weight = "medium") {
+  const c = row.addStack();
+  c.size = new Size(width, 0);
+  if (align === "right") c.addSpacer();
+  const t = addText(c, text, size, color, weight);
+  if (align === "center") { c.addSpacer(); }
+  if (align === "left") c.addSpacer();
+  return t;
+}
+
+function header(w, data, big) {
+  const h = w.addStack();
+  h.centerAlignContent();
+  addText(h, "🦄", big ? 15 : 12);
+  h.addSpacer(6);
+  addText(h, `${data.wallet.slice(0, 6)}…${data.wallet.slice(-4)}`, big ? 15 : 12, "text", "bold");
+  h.addSpacer();
+  addText(h, "Updated " + hhmm(data.at), big ? 12 : 10, "green", "medium");
+}
+
 function buildWidget(data) {
   const fam = config.widgetFamily || "medium";
+  const big = fam === "large" || fam === "extraLarge";
   const w = widgetBase();
   w.url = "scriptable:///run/" + encodeURIComponent(Script.name());
   w.refreshAfterDate = new Date(Date.now() + 10 * 60000);
-  const head = w.addStack();
-  head.centerAlignContent();
-  const out = data.rows.filter(r => r.state !== "in").length;
-  addText(head, fam === "small" ? "◆ LP" : "◆ ELYSIUM LP", 11, "accent", "bold");
-  head.addSpacer();
-  addText(head, fam === "small" ? `${data.rows.length}${out ? ` · ${out} OOR` : ""}` : `${data.rows.length} posisi${out ? ` · ${out} OOR` : ""}`, 10, out ? "amber" : "muted", "medium");
-  w.addSpacer(4);
-  const top = w.addStack();
-  top.bottomAlignContent();
-  addText(top, fmtUsd(data.valueUsd), fam === "small" ? 22 : 24, "text", "bold");
-  top.addSpacer(8);
-  const pc = (data.pnlUsd || 0) >= 0 ? "green" : "red";
-  if (fam !== "small") addText(top, `${fmtUsd(data.pnlUsd, true)} (${fmtPct(data.pnlPct)})`, 13, pc, "medium");
+  const bl = data.balances || {};
+
   if (fam === "small") {
-    addText(w, `${fmtUsd(data.pnlUsd, true)} · ${fmtPct(data.pnlPct)}`, 12, pc, "medium");
-    w.addSpacer(2);
-    addText(w, `fee ${fmtUsd(data.feesUsd)}`, 11, "muted");
+    const h = w.addStack(); h.centerAlignContent();
+    addText(h, "🦄", 11); h.addSpacer(4); addText(h, `${data.wallet.slice(0, 6)}…`, 11, "text", "bold"); h.addSpacer(); addText(h, hhmm(data.at), 9, "green");
+    w.addSpacer(6);
+    addText(w, "NET WORTH", 9, "pink", "bold");
+    addText(w, money(data.netWorthUsd), 20, "text", "bold");
+    w.addSpacer(4);
+    addText(w, `PnL ${money(data.pnlUsd, true)} ${fmtPct(data.pnlPct)}`, 11, pnlColor(data.pnlUsd), "medium");
+    addText(w, `fees ${money(data.feesUsd)}`, 11, "green", "medium");
     w.addSpacer();
-    const rr = data.rows.slice(0, 2);
-    for (const r of rr) { const s = w.addStack(); s.centerAlignContent(); dot(s, r); s.addSpacer(3); addText(s, r.symbol, 10, "text", "medium"); s.addSpacer(); addText(s, fmtPct(r.pnlPct, 1), 10, (r.pnlPct || 0) >= 0 ? "green" : "red", "regular", true); }
-    w.addSpacer(2);
-    addText(w, hhmm(data.at), 9, "faint");
+    addText(w, `posisi ${money((data.valueUsd || 0) + (data.feesUsd || 0))}`, 10, "text", "medium");
+    addText(w, `USDC nganggur ${money(bl.usdc)}`, 10, "blue", "medium");
+    addText(w, `in range ${data.inRange}/${data.rows.length}`, 10, data.inRange === data.rows.length ? "green" : "amber", "medium");
     return w;
   }
-  addText(w, `fee belum claim ${fmtUsd(data.feesUsd)} · wallet ${fmtUsd(data.walletUsd)}`, 10, "muted");
-  w.addSpacer(6);
-  const n = fam === "medium" ? 3 : fam === "large" ? 9 : 14;
+
+  header(w, data, big);
+  w.addSpacer(big ? 8 : 4);
+  const nw = w.addStack();
+  nw.topAlignContent();
+  const l = nw.addStack(); l.layoutVertically();
+  addText(l, "NET WORTH", big ? 12 : 9, "pink", "bold");
+  addText(l, money(data.netWorthUsd), big ? 30 : 22, "text", "bold");
+  nw.addSpacer();
+  const r = nw.addStack(); r.layoutVertically();
+  // Net worth = open positions (value + unclaimed fees) + USDC not in a position + HYPE + leftover tokens.
+  const hy = (bl.hype || 0) + (bl.whype || 0);
+  const lines = [
+    [`posisi ${money((data.valueUsd || 0) + (data.feesUsd || 0))}`, "text"],
+    [`USDC nganggur ${money(bl.usdc)}`, "blue"],
+    [`HYPE ${hy.toFixed(4)} (${money(hy * (data.hypeUsd || 0))})`, "muted"],
+  ];
+  if (data.leftoverUsd >= 0.005) lines.push([`shitters ${money(data.leftoverUsd)}`, "muted"]);
+  for (const [t, c] of lines) addText(r, t, big ? 11 : 9, c, "medium").rightAlignText();
+  w.addSpacer(big ? 10 : 6);
+
+  // totals
+  const tot = w.addStack();
+  const col4 = (label, value, color, width) => {
+    const c = tot.addStack(); c.layoutVertically(); if (width) c.size = new Size(width, 0);
+    addText(c, label, big ? 10 : 8, "faint", "medium");
+    addText(c, value, big ? 16 : 13, color, "bold");
+  };
+  col4(`LP · ${data.nfts}`, money(data.valueUsd), "text", big ? 92 : 84);
+  col4("FEES", money(data.feesUsd), "green", big ? 64 : 62);
+  col4("PNL", `${money(data.pnlUsd, true)} ${fmtPct(data.pnlPct)}`, pnlColor(data.pnlUsd));
+  tot.addSpacer();
+  const ir = tot.addStack(); ir.layoutVertically();
+  const a1 = addText(ir, "IN RANGE", big ? 10 : 8, "faint", "medium");
+  const a2 = addText(ir, `${data.inRange}/${data.rows.length}`, big ? 17 : 13, data.inRange === data.rows.length ? "green" : "amber", "bold");
+  w.addSpacer(big ? 12 : 6);
+
   if (!data.rows.length) addText(w, "Nggak ada posisi v3 / v4 terbuka.", 11, "muted");
-  for (const r of data.rows.slice(0, n)) {
-    const s = w.addStack();
-    s.centerAlignContent();
-    s.url = dexUrl(r.pool);
-    dot(s, r);
-    s.addSpacer(5);
-    addText(s, r.symbol, 12, "text", "bold");
-    if (r.posCount > 1) { s.addSpacer(3); addText(s, "×" + r.posCount, 9, "faint"); }
-    s.addSpacer();
-    if (fam !== "medium") { const b = s.addStack(); b.size = new Size(60, 0); b.addSpacer(); addText(b, rangeText(r), 10, STATE_COLOR[r.state], "regular", true); }
-    const v = s.addStack(); v.size = new Size(58, 0); v.addSpacer(); addText(v, fmtUsd(r.valueUsd), 11, "muted", "regular", true);
-    const p = s.addStack(); p.size = new Size(56, 0); p.addSpacer();
-    const bad = SETTINGS.ALERT_PNL_PCT !== null && r.pnlPct !== null && r.pnlPct <= SETTINGS.ALERT_PNL_PCT;
-    addText(p, fmtPct(r.pnlPct, 1), 11, bad ? "red" : (r.pnlPct || 0) >= 0 ? "green" : "red", bad ? "bold" : "regular", true);
+  else if (!big) {
+    for (const p of data.rows.slice(0, 2)) {
+      const s = w.addStack(); s.centerAlignContent(); s.url = dexUrl(p.pool);
+      cell(s, 70, p.symbol, 11, "text", "left", "bold");
+      cell(s, 70, money(p.valueUsd), 11, "text");
+      cell(s, 62, money(p.pnlUsd, true), 11, pnlColor(p.pnlUsd));
+      s.addSpacer(8);
+      s.addImage(rangeBar(p, 48, 12)).imageSize = new Size(48, 12);
+      cell(s, 32, rangeLabel(p), 10, STATE_COLOR[p.state]);
+      w.addSpacer(3);
+    }
+  } else {
+    const W = fam === "extraLarge" ? { sym: 90, val: 78, pnl: 64, fee: 56, fpd: 52, age: 40, bar: 70, pct: 40 } : { sym: 66, val: 56, pnl: 46, fee: 40, fpd: 38, age: 28, bar: 28, pct: 28 };
+    const fs = fam === "extraLarge" ? 12 : 10;
+    const hr = w.addStack();
+    cell(hr, W.sym, "", 8, "faint");
+    for (const [k, t] of [["val", "VALUE"], ["pnl", "PNL"], ["fee", "FEES"], ["fpd", "FEE%/D"], ["age", "AGE"]]) cell(hr, W[k], t, 8, "faint", "right", "bold");
+    hr.addSpacer(4);
+    cell(hr, W.bar + W.pct, "RANGE", 8, "faint", "left", "bold");
     w.addSpacer(4);
+    const n = fam === "extraLarge" ? 10 : 9;
+    for (const p of data.rows.slice(0, n)) {
+      const s = w.addStack(); s.centerAlignContent(); s.url = dexUrl(p.pool);
+      cell(s, W.sym, p.symbol + (p.posCount > 1 ? "" : ""), fs + 1, "text", "left", "bold");
+      cell(s, W.val, money(p.valueUsd), fs, "text");
+      cell(s, W.pnl, money(p.pnlUsd, true), fs, pnlColor(p.pnlUsd));
+      cell(s, W.fee, money(p.feesUsd), fs, "green");
+      cell(s, W.fpd, p.feePctDay !== null ? p.feePctDay.toFixed(2) + "%" : "--", fs, "red");
+      cell(s, W.age, ageText(p.ageHours), fs, "muted");
+      s.addSpacer(4);
+      s.addImage(rangeBar(p, W.bar, 12)).imageSize = new Size(W.bar, 12);
+      cell(s, W.pct, rangeLabel(p), fs - 1, STATE_COLOR[p.state]);
+      w.addSpacer(5);
+    }
+    if (data.rows.length > n) addText(w, `+${data.rows.length - n} posisi lagi: buka di app`, 9, "faint");
   }
   w.addSpacer();
-  addText(w, `${data.wallet.slice(0, 6)}…${data.wallet.slice(-4)} · ${hhmm(data.at)}`, 9, "faint");
+  addText(w, `All values USD · Elysium · ${data.rows.length} posisi / ${data.nfts} NFT · baca doang ${VERSION.split(" ")[0]}`, 9, "faint", "regular");
   return w;
 }
-function dot(s, r) { const d = s.addText("●"); d.font = Font.systemFont(8); d.textColor = col(STATE_COLOR[r.state]); }
-const rangeText = r => r.state === "in" ? (r.rangePct !== null ? Math.round(r.rangePct) + "%" : "in") : r.state === "above" ? "▲ atas" : "▼ bawah";
+const rangeLabel = r => r.state === "in" ? (r.rangePct !== null ? Math.round(r.rangePct) + "%" : "in") : r.state === "above" ? "▲" : "▼";
 
 // ----------------------------- table ----------------------------------------
 async function showTable(wallet) {
@@ -420,6 +544,11 @@ async function showTable(wallet) {
       const d = s.addText(fmtUsd(data.feesUsd), "fee belum claim"); d.titleFont = Font.mediumSystemFont(15); d.subtitleColor = col("muted"); d.widthWeight = 30; d.rightAligned();
       t.addRow(s);
       const bl = data.balances || {};
+      const nw = new UITableRow(); nw.height = 54;
+      const n1 = nw.addText(money(data.netWorthUsd), "total portfolio (net worth)"); n1.titleFont = Font.boldSystemFont(22); n1.subtitleColor = col("pink"); n1.widthWeight = 45;
+      const n2 = nw.addText(`posisi ${money((data.valueUsd || 0) + (data.feesUsd || 0))}`, `USDC nganggur ${money(bl.usdc)} · HYPE ${money(((bl.hype || 0) + (bl.whype || 0)) * (data.hypeUsd || 0))}${data.leftoverUsd >= 0.005 ? " · shitters " + money(data.leftoverUsd) : ""}`);
+      n2.rightAligned(); n2.widthWeight = 55; n2.titleFont = Font.mediumSystemFont(14); n2.subtitleColor = col("muted"); n2.subtitleFont = Font.systemFont(11);
+      t.addRow(nw);
       const wr = new UITableRow(); wr.height = 34;
       const x = wr.addText(`wallet ${bl.usdc !== null ? bl.usdc.toFixed(2) : "--"} USDC · ${bl.hype !== null ? bl.hype.toFixed(4) : "--"} HYPE${bl.whype ? " · " + bl.whype.toFixed(4) + " WHYPE" : ""} · HYPE ${data.hypeUsd ? "$" + data.hypeUsd.toFixed(2) : "--"}`);
       x.titleFont = Font.systemFont(12); x.titleColor = col("muted");
@@ -454,7 +583,7 @@ function positionRow(r) {
   const a = row.addText(`${r.symbol}${r.quoteSymbol !== "USDC" ? " · " + r.quoteSymbol : ""}${r.posCount > 1 ? "  ×" + r.posCount : ""}`,
     `${STATE_TEXT[r.state]}${r.state === "in" && r.rangePct !== null ? " " + Math.round(r.rangePct) + "%" : ""} · ${r.venue} · fee ${+r.lpFeePct.toFixed(2)}%`);
   a.widthWeight = 44; a.titleFont = Font.boldSystemFont(15); a.subtitleColor = col(STATE_COLOR[r.state]); a.subtitleFont = Font.systemFont(11);
-  const b = row.addText(fmtUsd(r.valueUsd), `fee ${fmtUsd(r.feesUsd)}`);
+  const b = row.addText(fmtUsd(r.valueUsd), `fee ${fmtUsd(r.feesUsd)}${r.feePctDay !== null && r.feePctDay !== undefined ? " · " + r.feePctDay.toFixed(2) + "%/hari" : ""}`);
   b.widthWeight = 26; b.rightAligned(); b.titleFont = Font.regularMonospacedSystemFont(13); b.subtitleColor = col("green"); b.subtitleFont = Font.systemFont(11);
   const bad = SETTINGS.ALERT_PNL_PCT !== null && r.pnlPct !== null && r.pnlPct <= SETTINGS.ALERT_PNL_PCT;
   const c = row.addText(fmtUsd(r.pnlUsd, true), fmtPct(r.pnlPct));
@@ -471,7 +600,8 @@ async function positionDetail(r) {
     `mcap range ${fmtUsd(r.capLo)} – ${fmtUsd(r.capHi)} · sekarang ${fmtUsd(r.mcapUsd)}`,
     `lebar ${r.widthPct.toFixed(1)}% · tick ${r.tickLower} → ${r.tickUpper} · sekarang ${r.tick}`,
     "",
-    `nilai ${fmtUsd(r.valueUsd)} · fee belum claim ${fmtUsd(r.feesUsd)}`,
+    `nilai ${fmtUsd(r.valueUsd)} · fee belum claim ${fmtUsd(r.feesUsd)}${r.feePctDay !== null && r.feePctDay !== undefined ? " (" + r.feePctDay.toFixed(2) + "%/hari)" : ""}`,
+    `umur ${ageText(r.ageHours)}${r.openedAt ? " · dibuka " + new Date(r.openedAt).toLocaleString() : ""}`,
     `deposit ${fmtUsd(r.depositUsd)} · PnL ${fmtUsd(r.pnlUsd, true)} (${fmtPct(r.pnlPct)})`,
     `${r.venue} · fee LP ${+r.lpFeePct.toFixed(2)}% · NFT #${r.ids.join(", #")}`,
     "",
