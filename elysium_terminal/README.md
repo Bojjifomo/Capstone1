@@ -139,6 +139,12 @@ cd elysium_terminal/executor && node tests/test_live_sim.mjs
 
 `elysium_terminal/data/` (gitignore): `activity.json`, `poolkeys.json`, `ids_<wallet>.json`, `settings.json`, `watchlist.json`, `ui_prefs.json`, `decisions.jsonl`, `closes.jsonl`, `rpc_usage.jsonl`, `groups.json` (NFT mana yang satu posisi), `auto.json` (rule + batas auto), `auto_log.jsonl`, `leftovers.json` (token yang belum kejual setelah close), `journal.jsonl` (posisi yang ditutup, buat 📊 Review), `flips.jsonl`, `narratives.jsonl` + `narrative/` (cache riset), `txfrom.json` (wallet per transaksi buat LP tape), `tight_config.json`, `tight_signals.json`.
 
+## Pool USDC, dibuka pakai USDC (default)
+
+Tabel pool, PING, search, dan tab Tight sekarang **cuma nampilin pool yang quote-nya USDC**, jadi ladder selalu dibuka pakai USDC (sama kayak RH Terminal yang USDG-only). Pool USDC/WHYPE juga masuk, karena quote-nya USDC. Pool HYPE / WHYPE mau muncul lagi: ⚙ Settings → Gate → **Quote pool = `USDC+HYPE`**. Posisi lu yang udah ada di pool HYPE tetap kelihatan di Portfolio dan semua tombolnya tetap jalan.
+
+Modal zap sekarang nunjukin **saldo quote wallet** (USDC, atau HYPE/WHYPE di pool HYPE) dan berapa yang dibutuhin ladder itu. Kalau kurang, tombol **Buka ladder** dikunci dan zap cepat ⚡ nolak sebelum ngirim apa pun, jadi nggak ada lagi error "wallet holds … ladder needs …" sesudah klik.
+
 ## Dari DLMM Flip Terminal dan LP Web (Des 2026)
 
 ### 🔁 Flip bid-ask (per posisi, di ⚙ Auto atau tombol)

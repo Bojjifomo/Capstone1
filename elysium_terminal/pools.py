@@ -14,6 +14,25 @@ from . import chain, filters, market
 META_TTL = 6 * 3600
 
 
+def quote_mode(cfg: dict) -> str:
+    """'USDC' (default: only pools quoted in USDC, opened with USDC) or 'USDC+HYPE'. An old config
+    with a list of quotes means all of them."""
+    q = (cfg.get("universe") or {}).get("quotes", "USDC")
+    return q if isinstance(q, str) and q in ("USDC", "USDC+HYPE") else "USDC+HYPE"
+
+
+def quote_ok(key: dict | None, cfg: dict) -> bool:
+    """Pools quoted in what this terminal trades: USDC only by default (⚙ Gate → Quote pool)."""
+    if not key:
+        return False
+    q = chain.quote_side(key)
+    if q is None:
+        return False
+    if quote_mode(cfg) == "USDC":
+        return key["currency0" if q == 0 else "currency1"] == chain.USDC
+    return True
+
+
 def mark_clones(rows: list[dict]) -> None:
     """Same symbol, different token contract: the oldest one is most likely the original,
     the rest are look-alikes (often wash-traded to look busy). Sets row["clone"]."""
@@ -244,7 +263,9 @@ class Book:
     def rows(self, watch: list[str] | None = None) -> dict:
         cfg, now = self.cfg, time.time()
         hype = self.ix.hype_usd()
-        act = {r["pool"]: r for r in self.ix.rows()}
+        # quote filter BEFORE the top-N cut, so HYPE pools never push USDC pools out of the
+        # DexScreener budget (scan.maxPools)
+        act = {r["pool"]: r for r in self.ix.rows() if quote_ok(r.get("key"), cfg)}
         top = sorted(act.values(), key=lambda r: -((r["win"]["1h"]["feesUsd"] or 0) + (r["win"]["24h"]["feesUsd"] or 0) / 24))
         ids = [r["pool"] for r in top[: int(cfg["scan"]["maxPools"])]]
         for w in watch or []:
@@ -257,7 +278,7 @@ class Book:
         keys = {}
         for i in ids:
             keys[i] = act[i]["key"] if i in act else self.extra.get(i) or self.ix.keys.get(i)
-        ids = [i for i in ids if keys.get(i)]
+        ids = [i for i in ids if quote_ok(keys.get(i), cfg)]
         try:
             dx = market.pairs(ids)
         except Exception:
@@ -366,7 +387,7 @@ class Book:
                         ids.append(pid)
         self.add_pools(ids)
         keys = {i: self.ix.keys.get(i) or self.extra.get(i) for i in ids}
-        ids = [i for i in ids if keys.get(i)]
+        ids = [i for i in ids if quote_ok(keys.get(i), self.cfg)]
         act = {r["pool"]: r for r in self.ix.rows() if r["pool"] in ids}
         s0 = self._slot0([i for i in ids if i not in act], keys)
         toks = set()
@@ -378,7 +399,7 @@ class Book:
                 if not key or pid in ids:
                     continue
                 sym = (meta.get(key["currency0" if chain.quote_side(key) == 1 else "currency1"]) or {}).get("symbol") or ""
-                if ql and ql in sym.lower():
+                if ql and ql in sym.lower() and quote_ok(key, self.cfg):
                     ids.append(pid)
                     keys[pid] = key
         try:

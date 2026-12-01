@@ -460,8 +460,31 @@ const post = (url, body) => getJson(url, { method: "POST", headers: { "Content-T
 const stepsHtml = s => (s.steps || []).map(x => `${esc(x.step || x.label || "tx")}: ${x.hash ? "✓ " + txLink(x.hash) : x.simulated ? "✓ simulasi lolos" : x.planned ? "direncanakan (butuh hasil langkah sebelumnya)" : x.needed ? "perlu approve dulu" : x.received != null ? "✓" : "–"}`).join("<br>");
 const practiceNote = s => s.practice || s.dryRun ? `<br><span class="warn">PRACTICE MODE: cuma simulasi, nggak ada yang dikirim.</span>${s.note ? " " + esc(s.note) : ""}` : "";
 
+// Wallet balance of the pool's quote, so a ladder the wallet cannot pay for is caught before the click.
+async function quoteFunds(r) {
+  let b;
+  try { b = await getJson("/api/balances", null, 15000); } catch (e) { return null; }
+  if (!b || !b.ok) return null;
+  const gas = b.gasReserveHype || 0.01;
+  let have;
+  if (r.quoteSymbol === "USDC") have = b.usdc;
+  else if (r.quoteSymbol === "WHYPE") have = (b.whype || 0) + Math.max(0, (b.hype || 0) - gas);   // v3 WHYPE pools take native HYPE too
+  else have = Math.max(0, (b.hype || 0) - gas);
+  const px = r.quoteSymbol === "USDC" ? 1 : (r.quoteUsd || ethUsd());
+  return have == null ? null : { have, sym: r.quoteSymbol === "WHYPE" ? "HYPE/WHYPE" : r.quoteSymbol, usd: px ? have * px : null, px };
+}
+const fundsLine = (f, sz) => {
+  if (!f) return "";
+  const need = f.px ? sz / f.px : null, ok = need == null || f.have + 1e-9 >= need;
+  return `<div class="${ok ? "muted" : "neg"}">${ok ? "✓" : "⛔"} saldo ${f.sym} ${f.have.toPrecision(5)}${f.usd != null ? ` (${fmtUsd(f.usd)})` : ""}${need != null ? ` · ladder ini butuh ${need.toPrecision(5)} ${f.sym}` : ""}${ok ? "" : ` · kurang: isi ${f.sym} dulu${f.sym === "USDC" ? "" : " atau pilih pool USDC"}`}</div>`;
+};
 async function quickZap(r, size) {
   if (!trade.ready()) { alert(trade.why()); return; }
+  const f = await quoteFunds(r);
+  if (f && f.px && f.have + 1e-9 < size / f.px) {
+    alert(`Saldo ${f.sym} kurang buat ladder ${fmtUsd(size)} di ${r.symbol}/${r.quoteSymbol}.\nWallet: ${f.have.toPrecision(5)} ${f.sym}${f.usd != null ? " (" + fmtUsd(f.usd) + ")" : ""}, butuh ${(size / f.px).toPrecision(5)} ${f.sym}.`);
+    return;
+  }
   const verb = practice() ? "Simulasi" : "KIRIM BENERAN";
   if (!confirm(`${verb}: ladder ${r.symbol}/${r.quoteSymbol} ${fmtUsd(size)}\n${practice() ? "Practice: eth_call, tidak ada yang dikirim." : "Ini transaksi mainnet."}`)) return;
   toast(practice() ? "Simulasi ladder…" : "Kirim ladder…");
@@ -485,6 +508,7 @@ function openZap(r, size) {
       <span class="muted" id="zAlt"></span>
     </div>
     <div id="zBody" style="margin-top:10px"></div>
+    <div id="zFunds"></div>
     <div id="zLadder" class="muted">Plan ladder…</div>
     <div class="acts">
       <button class="btn go" id="zOpen" ${trade.ready() ? "" : "disabled"} title="${esc(trade.why())}">${trade.ready() ? (practice() ? "🧪 Simulasi ladder" : "⚡ Buka ladder") : "🔒 " + esc(trade.why())}</button>
@@ -493,7 +517,7 @@ function openZap(r, size) {
       <span class="spacer"></span><button class="btn" id="zClose">Tutup</button>
     </div><div class="res" id="zMsg">${exec ? `⚠ Executor: ${esc(exec)}` : ""}</div>`;
   $("#modal").classList.remove("hidden");
-  let cur = null, planTimer = null, planSeq = 0;
+  let cur = null, planTimer = null, planSeq = 0, funds = null;
   const draw = () => {
     const sz = parseFloat($("#zSize").value) || 0, bottom = parseFloat($("#zBottom").value) || 60;
     const top = parseFloat($("#zTop").value) || 0, slices = parseInt($("#zSlices").value, 10) || 5;
@@ -510,6 +534,7 @@ function openZap(r, size) {
         ${gateFails.length ? esc(gateFails.join(" · ")) : `Gate lolos · ${fmtPct(sizePct, 2)} dari TVL`}</div>
       ${[...warn, ...flags].map(x => `<div class="warn">${esc(x)}</div>`).join("")}`;
     cur = { sz, bottom, top, slices, gateFails, flags, over: sz > maxUsd + 1e-9 };
+    paintFunds();
     clearTimeout(planTimer);
     planTimer = setTimeout(loadPlan, 350);
   };
@@ -538,6 +563,14 @@ function openZap(r, size) {
       level: r.verdict.level, gatesFailed: r.verdict.gatesFailed, flags: r.verdict.flags });
     $("#zMsg").textContent = "Logged: skip → data/decisions.jsonl";
   };
+  function paintFunds() {
+    const el = $("#zFunds");
+    if (!el) return;
+    el.innerHTML = fundsLine(funds, cur ? cur.sz : size);
+    const short = funds && funds.px && cur && funds.have + 1e-9 < cur.sz / funds.px;
+    if ($("#zOpen")) $("#zOpen").disabled = !trade.ready() || !!short;
+  }
+  if (trade.ready()) quoteFunds(r).then(f => { funds = f; paintFunds(); });
   $("#zOpen").onclick = async () => {
     if (!trade.ready() || !cur.plan) return;
     const over = [...cur.gateFails, ...(cur.over ? ["di atas cap loss budget"] : [])];

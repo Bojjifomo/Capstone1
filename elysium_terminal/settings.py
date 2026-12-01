@@ -21,6 +21,7 @@ SCHEMA = [
     ("position.lossBudgetPct", "Risk", "Loss budget per posisi (% bankroll)", "num", {"min": 0.1, "max": 100}),
     ("trade.maxLossPct", "Risk", "Swap: batal kalau di bawah harga pool > (%)", "num", {"min": 0.5, "max": 50}),
     ("filterPreset", "Gate", "Preset filter: elysium = angka Elysium (default) · dlmm = angka DLMM Solana (ketat)", "select", {"options": ["elysium", "dlmm"]}),
+    ("universe.quotes", "Gate", "Quote pool: USDC = cuma pool USDC, dibuka pakai USDC (default) · USDC+HYPE = pool HYPE juga", "select", {"options": ["USDC", "USDC+HYPE"]}),
     ("universe.minLpFeePct", "Gate", "Fee LP min (%)", "num", {"min": 0}),
     ("universe.maxLpFeePct", "Gate", "Fee LP maks (%) (di atas = honeypot)", "num", {"min": 0.01, "max": 100}),
     ("gates.minPoolAgeMinutes", "Gate", "Umur pool min (menit)", "num", {"min": 0}),

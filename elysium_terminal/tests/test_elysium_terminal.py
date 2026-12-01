@@ -158,6 +158,28 @@ class Verdict(unittest.TestCase):
         self.assertEqual((self.ev(row(vol={"1h": 0, "24h": 200_000}))["level"], v["level"]), ("OPEN", "CAREFUL"))
 
 
+class QuoteUniverse(unittest.TestCase):
+    TOK = "0x" + "cd" * 20
+
+    def test_usdc_only_by_default(self):
+        cfg = json.loads(json.dumps(CFG))
+        self.assertEqual(pools.quote_mode(cfg), "USDC")
+        usdc = {"currency0": chain.USDC, "currency1": self.TOK}
+        hype = {"currency0": chain.ZERO, "currency1": self.TOK}
+        whype = {"currency0": chain.WHYPE, "currency1": self.TOK}
+        usdc_whype = {"currency0": chain.USDC, "currency1": chain.WHYPE}     # USDC outranks WHYPE: a USDC pool
+        self.assertEqual([pools.quote_ok(k, cfg) for k in (usdc, hype, whype, usdc_whype)], [True, False, False, True])
+        cfg["universe"]["quotes"] = "USDC+HYPE"
+        self.assertEqual([pools.quote_ok(k, cfg) for k in (usdc, hype, whype)], [True, True, True])
+        self.assertFalse(pools.quote_ok({"currency0": self.TOK, "currency1": "0x" + "ef" * 20}, cfg))
+
+    def test_an_old_list_of_quotes_keeps_every_pool(self):
+        self.assertEqual(pools.quote_mode({"universe": {"quotes": ["USDC", "HYPE", "WHYPE"]}}), "USDC+HYPE")
+
+    def test_the_setting_is_in_the_form(self):
+        self.assertIn("universe.quotes", settings.KEYS)
+
+
 class Clones(unittest.TestCase):
     def test_the_oldest_contract_is_the_original(self):
         rows = [row(token="0x" + "a1" * 20, ageHours=200), row(token="0x" + "a2" * 20, ageHours=5),

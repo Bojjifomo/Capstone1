@@ -757,6 +757,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not (wallet.startswith("0x") and len(wallet) == 42):
                     return self._json({"error": "wallet address 0x… (42 karakter)"}, 400)
                 return self._json(_pf_view(portfolio_of(wallet, q.get("force") == "1")))
+            if u.path == "/api/balances":
+                tw = node.trade_wallet() if node.key_configured() else {}
+                if not tw.get("ok"):
+                    return self._json({"ok": False, "error": "belum ada key"})
+                bal = portfolio.wallet_balances(tw["address"])
+                return self._json({"ok": True, "wallet": tw["address"], **bal,
+                                   "gasReserveHype": self.cfg["trade"].get("gasReserveHype", 0.01)})
             if u.path == "/api/narrative":
                 return self._json({"ok": True, "result": narrative.cached(q.get("mint") or ""),
                                    "claudeCode": bool(narrative.find_claude())})
