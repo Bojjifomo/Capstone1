@@ -80,5 +80,11 @@
     "gasReserveHype": 0.01
   },
   "filterPreset": "elysium",
-  "_filterPreset": "elysium = these values | dlmm = DLMM Terminal's Solana numbers (settings.PRESETS); a value you set in ⚙ wins over either"
+  "_filterPreset": "elysium = these values | dlmm = DLMM Terminal's Solana numbers (settings.PRESETS); a value you set in ⚙ wins over either",
+  "narrative": {
+    "cacheHours": 6,
+    "timeoutSec": 300,
+    "model": null,
+    "_note": "🔎 Riset narasi: Claude Code (claude -p, web search + fetch saja) di Mac ini, pakai langganan Claude, bukan API key"
+  }
 }

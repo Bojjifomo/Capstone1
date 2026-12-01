@@ -83,5 +83,18 @@ check("re-entry spends no more than came back", same.slices.reduce((a, x) => a +
 const sameQ1 = planSame({ ...k60, currency0: "0x" + "cd".repeat(20), currency1: WHYPE }, 54011, 10n ** 18n, false, [olds[0]]);
 check("quote is token1: the range sits below the tick", sameQ1.slices[0].tickUpper === 54000 && sameQ1.slices[0].tickLower === 53880);
 
+// flip → ask: the token that came out goes back in as the same shape, on the token side of the price
+{
+  const kq0 = { currency0: ZERO, currency1: "0x" + "cd".repeat(20), fee: 3000, tickSpacing: 60, hooks: ZERO };   // quote = c0, token = c1
+  const crossed = [{ tickLower: 52800, tickUpper: 53100, liquidity: 10n ** 20n }, { tickLower: 52500, tickUpper: 52800, liquidity: 2n * 10n ** 20n }];
+  const ask = planSame(kq0, 53400, 10n ** 18n, false, crossed);                        // deposit token1 -> below the tick
+  check("flip ask (token = c1) sits at or under the tick: all token1", ask.slices.every(x => x.tickUpper <= 53400) && ask.slices[0].tickUpper === 53400,
+    JSON.stringify(ask.slices.map(x => [x.tickLower, x.tickUpper])));
+  check("flip ask keeps the widths", ask.slices.map(x => x.tickUpper - x.tickLower).sort().join() === "300,300");
+  const kq1 = { ...kq0, currency0: "0x" + "cd".repeat(20), currency1: WHYPE };          // token = c0
+  const ask0 = planSame(kq1, 53400, 10n ** 18n, true, crossed);
+  check("flip ask (token = c0) sits above the tick: all token0", ask0.slices.every(x => x.tickLower > 53400));
+}
+
 console.log(fails ? `\n${fails} FAILED` : "\nOFFLINE ENCODING OK");
 process.exit(fails ? 1 : 0);

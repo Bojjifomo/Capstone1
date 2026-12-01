@@ -217,7 +217,7 @@ class Book:
             "key": {k: key[k] for k in ("currency0", "currency1", "fee", "tickSpacing", "hooks") if k in key},
             "hooks": key.get("hooks") or chain.ZERO, "tickSpacing": key.get("tickSpacing"), "dynamicFee": dynamic,
             "lpFee": lp_fee, "lpFeePct": round(lp_fee / 1e4, 4) if lp_fee is not None else None,
-            "tick": tick, "priceQuote": price_q, "priceUsd": price_usd, "mcapUsd": mcap,
+            "tick": tick, "priceQuote": price_q, "priceUsd": price_usd, "mcapUsd": mcap, "decimals": dt,
             "tvlUsd": tvl, "ageHours": (now - created) / 3600 if created else None,
             "fees": fees, "vol": vols, "feePctDay": fee_pct_day,
             "swaps": {w: (win.get(w) or {}).get("swaps") for w in ("5m", "1h", "24h")},

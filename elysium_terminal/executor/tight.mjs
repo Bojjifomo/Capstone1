@@ -17,7 +17,7 @@
 //
 // Dry run: open simulates the swap; rebalance simulates the close. The later steps need
 // tokens that do not exist until the earlier ones are real, so they are planned, not simulated.
-import { args, done, fail, tradeProvider, loadSigner, describePool, slot0, quoteSide, quoteSymbol, decimalsOf,
+import { args, done, fail, progress, tradeProvider, loadSigner, describePool, slot0, quoteSide, quoteSymbol, decimalsOf,
   balanceOf, alignRange, mintAmounts, balancePlan, perLiquidity, sqrtOf, approvalTxs, erc20Approval, sendTx, deadline,
   tightMintCalldataV4, tightMintCalldataV3, mintedIds, wrapTx, v3LpFee, POSITION_MANAGER, ZERO, WHYPE, GAS_RESERVE,
   ethers } from "./lib.mjs";
@@ -121,6 +121,7 @@ try {
 
   // ---- 2. swap to the mix the new range needs ----------------------------------
   out.stage = "swap";
+  progress("hitung komposisi range baru");
   let s0 = await read();
   let band = band0(s0);
   const startQuote = inQuote(s0, bud0, bud1);
@@ -152,6 +153,7 @@ try {
 
   // ---- 3. mint ------------------------------------------------------------------
   out.stage = "mint";
+  progress("mint range");
   s0 = await read();
   if (!(band.tickLower <= s0.tick && s0.tick < band.tickUpper)) band = band0(s0);   // the swap (or the market) moved the price out
   const sp = sqrtOf(s0.sqrtPriceX96);

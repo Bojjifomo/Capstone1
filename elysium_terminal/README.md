@@ -118,7 +118,7 @@ Approve: v4 dan swap Uniswap resmi lewat Permit2. v3 ElysiumSwap (mint + SwapRou
 **Tes** (offline nggak nyentuh jaringan; live sim cuma `eth_call`):
 
 ```bash
-python3 -m unittest elysium_terminal.tests.test_elysium_terminal elysium_terminal.tests.test_tight elysium_terminal.tests.test_auto
+python3 -m unittest elysium_terminal.tests.test_elysium_terminal elysium_terminal.tests.test_tight elysium_terminal.tests.test_auto elysium_terminal.tests.test_upgrades
 cd elysium_terminal/executor && node tests/test_offline.mjs
 cd elysium_terminal/executor && node tests/test_live_sim.mjs
 ```
@@ -137,7 +137,39 @@ cd elysium_terminal/executor && node tests/test_live_sim.mjs
 
 ## Data
 
-`elysium_terminal/data/` (gitignore): `activity.json`, `poolkeys.json`, `ids_<wallet>.json`, `settings.json`, `watchlist.json`, `ui_prefs.json`, `decisions.jsonl`, `closes.jsonl`, `rpc_usage.jsonl`, `groups.json` (NFT mana yang satu posisi), `auto.json` (rule + batas auto), `auto_log.jsonl`, `leftovers.json` (token yang belum kejual setelah close), `tight_config.json`, `tight_signals.json`.
+`elysium_terminal/data/` (gitignore): `activity.json`, `poolkeys.json`, `ids_<wallet>.json`, `settings.json`, `watchlist.json`, `ui_prefs.json`, `decisions.jsonl`, `closes.jsonl`, `rpc_usage.jsonl`, `groups.json` (NFT mana yang satu posisi), `auto.json` (rule + batas auto), `auto_log.jsonl`, `leftovers.json` (token yang belum kejual setelah close), `journal.jsonl` (posisi yang ditutup, buat 📊 Review), `flips.jsonl`, `narratives.jsonl` + `narrative/` (cache riset), `txfrom.json` (wallet per transaksi buat LP tape), `tight_config.json`, `tight_signals.json`.
+
+## Dari DLMM Flip Terminal dan LP Web (Des 2026)
+
+### 🔁 Flip bid-ask (per posisi, di ⚙ Auto atau tombol)
+
+- **bid → ask**: posisi quote-only lu (ladder / range) yang harganya udah turun **nembus semuanya** (100% token). Flip = close, token-nya **nggak dijual**, dibuka lagi sebagai range **bentuk sama** (jumlah range, lebar tick, pembagian isi) tepat **di atas harga**. Token-nya kejual jadi quote sendiri kalau harga balik naik.
+- **ask → bid**: posisi ask yang harganya naik nembus semuanya (100% quote lagi). Flip = close, buka lagi quote-only bentuk sama tepat di bawah harga.
+- Ladder satu baris = satu grup, jadi flip selalu nunggu **seluruh ladder** ketembus (sama dengan aturan Flip Terminal 23 Nov).
+- ⚙ Auto → **Flip bid-ask: off / alert / auto**. Kalau nyala, dia menggantikan aksi "harga turun" buat bid. `alert` = kabarin sekali (Telegram + 📡) dan tombol **🔁 Flip → ask** jadi hijau. `auto` = langsung kirim. Nunggu harga di luar selama "tahan di luar range", plus jeda dan batas per hari yang sama dengan aksi range.
+- Sebelum kirim, executor baca posisinya **on-chain** lagi. Belum ketembus semua = nggak dikirim, dicoba di cek berikutnya (nggak dihitung gagal).
+- Baris hasil flip ditandai `ask`. Ask yang nunggu di atas harga itu normal: aksi "turun" nggak jalan di situ. Kalau ask nunggu lebih dari **12 jam** (`staleAskHours`) lu dikabarin sekali: di bawah sana nggak ada fee, pertimbangkan Close+swap.
+- PnL nyambung: deposit awal dibawa ke posisi baru (sama kayak re-entry), jadi TP/SL tetap ngukur dari modal awal.
+- Risiko sama dengan bot flip: token yang terus turun bikin lu pegang token di ask yang nggak pernah kejual. Flip nggak pernah jual rugi; buat keluar pakai Close+swap.
+
+### 📡 Aktivitas live
+
+Panel di kanan bawah (HP: di atas bar bawah). Tiap buka, close, close+swap, re-entry, flip, jual ulang token sisa, cleanup, dan riset narasi muncul di situ **langkah demi langkah** pas jalan (simulasi, terkirim, masuk + berapa detik + link tx), termasuk yang dijalanin auto (ditandai `auto`). Disimpan 40 terakhir sampai server restart.
+
+### 📊 Review + jurnal
+
+- Tiap posisi yang **beneran** ditutup (Close, Close+swap, Re-entry, Flip, auto) dicatat di `data/journal.jsonl`: deposit, nilai, fee, PnL, umur, dan **entry check pas posisi dibuka** dari terminal ini (level, gate, flag, angka-angkanya). Practice nggak dicatat.
+- Re-entry dan flip satu rangkaian sama posisi awalnya: tiap baris cuma nyimpen PnL tambahan sejak baris sebelumnya, jadi totalnya nggak kehitung dua kali.
+- Tombol **📊 Review** di Portfolio: PnL per koin (dan berapa yang dari fee vs dari harga), plus tiap aturan filter: rata-rata PnL posisi yang kena aturan itu vs sisanya, dan masih sama atau kebalik kalau koin terbaik dikeluarin. **⬇ Jurnal CSV** buat dibuka di spreadsheet.
+- Jurnal mulai dari versi ini. Posisi yang dibuka sebelum ini kecatat juga waktu ditutup, tapi tanpa entry check.
+
+### 🔎 Riset narasi (Claude Code)
+
+Di detail pool: **🔎 Riset narasi** → narasi token, momentum, siapa yang ngomongin di X, red flag, dan kesimpulan **KUAT / SEDANG / LEMAH / BAHAYA** dengan link sumber. Jalannya pakai **Claude Code** di Mac mini (`claude -p`, cuma web search + web fetch), pakai **langganan Claude lu**, bukan API key (`ANTHROPIC_API_KEY` sengaja dibuang dari environment-nya). Setup sekali: `curl -fsSL https://claude.ai/install.sh | bash`, lalu `claude` sekali buat login. Satu riset ±1–3 menit, cache 6 jam per token (↻ = riset ulang), log di `data/narratives.jsonl`. Konteks, bukan sinyal: AI bisa salah, jawaban tanpa sumber ditandai ⚠.
+
+### LP tape (dari LP Web)
+
+Di detail pool: **▸ tampilkan** di bagian LP tape → siapa yang **nambah / narik likuiditas** di pool itu 6 jam terakhir: wallet (link explorer, punya lu ditandai "lu"), ukuran $, range-nya relatif ke harga sekarang, umur, tx. Atasnya total masuk vs keluar dan jumlah wallet. Dibaca dari chain pas diminta aja (satu `getLogs` per pool + satu lookup wallet per transaksi baru, wallet di-cache di `data/txfrom.json`), di-cache 60 detik. Ukuran pool v4 = likuiditas itu dihitung di harga sekarang (≈); v3 = jumlah token pas transaksi. Fee collect (likuiditas 0) nggak dihitung.
 
 ## Upgrade dari RH Terminal / DLMM Terminal (Nov 2026)
 

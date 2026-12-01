@@ -250,7 +250,7 @@ def exit_events(lad: dict, cfg: dict) -> list[dict]:
     rp = lad.get("rangePct")
     if x.get("alertBottomThirdOfRange") and rp is not None and 0 <= rp < 100 / 3 and lad["inRangeCount"] and lad.get("kind") == "ladder":
         ev.append({"kind": "alert", "rule": "bottomThird", "msg": f"harga di 1/3 bawah range ({rp:.0f}%)"})
-    if x.get("alertFullyConverted") and rp is not None and rp < 0:
+    if x.get("alertFullyConverted") and rp is not None and rp < 0 and lad.get("kind") != "ask":
         ev.append({"kind": "alert", "rule": "converted", "msg": "harga lewat bawah semua slice: sekarang pegang token"})
     if x.get("takeProfitPct") is not None and pnl is not None and pnl >= x["takeProfitPct"]:
         ev.append({"kind": "close", "rule": "takeProfit", "msg": f"take profit: PnL {pnl:+.1f}% ≥ +{x['takeProfitPct']}%"})
@@ -433,6 +433,7 @@ def _group_row(grp: dict, cfg: dict, meta: dict, book, now: float) -> dict:
         "pnlUsd": pnl, "pnlPct": pnl / deposit * 100 if pnl is not None and deposit else None,
         "openedAt": opened, "heldHours": (now - opened) / 3600 if opened else None,
         "rebalances": int(m.get("rebalances") or 0),
+        "origin": m.get("origin") or grp["id"], "entry": m.get("entry"),
         "mcapUsd": cap, "capLo": cap_lo, "capHi": cap_hi,
         "hooked": str(k.get("hooks") or chain.ZERO).lower() != chain.ZERO,
         "dynamicFee": bool(int(k.get("fee") or 0) & chain.DYNAMIC_FEE),

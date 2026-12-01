@@ -108,6 +108,10 @@ export function args() {
 }
 const stats = { calls: 0, byHost: {} };
 export const done = obj => { process.stdout.write(JSON.stringify({ ...obj, rpc: stats }, (k, v) => typeof v === "bigint" ? v.toString() : v) + "\n"); };
+// One step for the 📡 Aktivitas panel. stderr, so it never mixes with the JSON answer on stdout.
+export const progress = (msg, extra = {}) => {
+  try { process.stderr.write("@@P " + JSON.stringify({ msg, ...extra }, (k, v) => typeof v === "bigint" ? v.toString() : v) + "\n"); } catch { /* panel only */ }
+};
 export const fail = (e, extra) => done({ ok: false, error: String((e && (e.shortMessage || e.reason || e.message)) || e).slice(0, 400), ...extra });
 
 function counted(url) {
@@ -511,6 +515,7 @@ const _nextNonce = {};
 export async function sendTx(signer, { to, data, value = 0n, label = "tx" }, { dryRun = false, from, retries = 0 } = {}) {
   const provider = signer ? signer.provider : tradeProvider();
   const sender = from || (signer && signer.address);
+  progress(`simulasi ${label}`);
   for (let i = 0; ; i++) {
     try {
       await provider.call({ from: sender, to, data, value });
@@ -520,15 +525,18 @@ export async function sendTx(signer, { to, data, value = 0n, label = "tx" }, { d
       throw new Error(`${label}: would revert, not sent (${String(e.shortMessage || e.reason || e.message).slice(0, 180)})`);
     }
   }
-  if (dryRun) return { label, simulated: true };
+  if (dryRun) { progress(`${label}: simulasi lolos (practice, nggak dikirim)`); return { label, simulated: true }; }
   const gas = (await provider.estimateGas({ from: sender, to, data, value })) * 13n / 10n;
   const who = sender.toLowerCase();
+  const t0 = Date.now();
   const pending = await provider.getTransactionCount(sender, "pending");
   const nonce = Math.max(pending, _nextNonce[who] || 0);
   const tx = await signer.sendTransaction({ to, data, value, gasLimit: gas, chainId: CHAIN_ID, nonce });
   _nextNonce[who] = nonce + 1;
+  progress(`${label}: terkirim, nunggu masuk block`, { hash: tx.hash });
   const rc = await tx.wait(1, 180_000);
-  if (!rc || rc.status !== 1) throw new Error(`${label}: reverted on chain ${tx.hash}`);
+  if (!rc || rc.status !== 1) { progress(`${label}: revert di chain`, { hash: tx.hash }); throw new Error(`${label}: reverted on chain ${tx.hash}`); }
+  progress(`${label}: masuk (${((Date.now() - t0) / 1000).toFixed(1)}s)`, { hash: tx.hash });
   return { label, hash: tx.hash, gasUsed: rc.gasUsed, fee: rc.gasUsed * (rc.gasPrice || 0n), logs: rc.logs, block: rc.blockNumber };
 }
 

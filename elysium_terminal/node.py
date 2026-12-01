@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -68,22 +69,55 @@ def _log(script: str, args: list[str], res: dict) -> None:
         pass
 
 
-def run(script: str, args: list[str], timeout: int = 300) -> dict:
+def run(script: str, args: list[str], timeout: int = 300, on_progress=None) -> dict:
+    """Run one executor script. `on_progress(dict)` gets each step it reports on stderr (`@@P {...}`)
+    while it runs; the answer is the last JSON line on stdout."""
     missing = ready()
     if missing:
         return {"ok": False, "error": missing}
     env = dict(os.environ)
     env.pop("RH_PRIVATE_KEY", None)     # never let the Robinhood key sign an Elysium tx by accident
     try:
-        r = subprocess.run(["node", str(EXECUTOR / script), *args], capture_output=True, text=True,
-                           timeout=timeout, env=env)
+        proc = subprocess.Popen(["node", str(EXECUTOR / script), *args], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=env)
+    except OSError as exc:
+        return {"ok": False, "error": f"node gagal jalan: {exc}"}
+    errs: list[str] = []
+
+    def pump():
+        for line in proc.stderr:
+            if line.startswith("@@P "):
+                if on_progress:
+                    try:
+                        on_progress(json.loads(line[4:]))
+                    except Exception:
+                        pass
+            else:
+                errs.append(line)
+
+    chunks: list[str] = []
+
+    def drain():
+        chunks.append(proc.stdout.read())
+
+    # stderr and stdout each get their own reader: communicate() would also read stderr and
+    # swallow progress lines before pump() sees them
+    reader, writer = threading.Thread(target=pump, daemon=True), threading.Thread(target=drain, daemon=True)
+    reader.start()
+    writer.start()
+    try:
+        proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
+        proc.kill()
         return {"ok": False, "error": f"{script} nggak selesai dalam {timeout} detik (cek tx di explorer sebelum coba lagi)"}
-    res = last_json(r.stdout)
+    writer.join(timeout=10)
+    reader.join(timeout=5)
+    out = "".join(chunks)
+    res = last_json(out)
     if res is not None:
         _log(script, args, res)
         return res
-    return {"ok": False, "error": (r.stderr.strip() or r.stdout.strip())[-600:]}
+    return {"ok": False, "error": ("".join(errs).strip() or out.strip())[-600:]}
 
 
 def key_configured() -> bool:
