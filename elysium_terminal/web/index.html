@@ -11,14 +11,13 @@
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Elysium Terminal</title>
-<link rel="stylesheet" href="style.css?v=6">
+<link rel="stylesheet" href="style.css?v=7">
 </head>
 <body>
 <header class="top">
   <div class="brand">◆ ELY <b>TERMINAL</b> <small class="muted" id="ver"></small></div>
   <nav>
     <button class="tab on" data-view="pools">🧭 Pilih pool</button>
-    <button class="tab" data-view="tight">🎯 Tight</button>
     <button class="tab" data-view="portfolio">💼 Portfolio <span id="posCount" class="pill hidden">0</span></button>
   </nav>
   <div class="stat" id="stNet">posisi <b>--</b></div>
@@ -95,7 +94,7 @@
   <section class="left hidden" id="viewPortfolio">
     <div class="bar">
       <span class="title">PORTFOLIO</span>
-      <span class="muted">satu baris per posisi · dibaca dari chain · ⚙ auto per posisi (TP, SL, re-entry / close saat keluar range)</span>
+      <span class="muted">satu baris per posisi · dibaca dari chain · auto per posisi: TP · re-entry · flip bid-ask</span>
       <span class="spacer"></span>
       <input id="wallet" placeholder="wallet 0x…" autocomplete="off" spellcheck="false">
       <button class="btn" id="loadWallet">Load</button>
@@ -120,13 +119,6 @@
     <div class="note" id="pfRules"></div>
   </section>
 
-  <section class="left hidden" id="viewTight">
-    <div class="bar">
-      <span class="title">TIGHT RANGE</span>
-      <span class="muted">range sempit dua sisi (beli token saat buka). Bukan janji profit: target %/jam cuma filter.</span>
-    </div>
-    <div id="tightRoot"><div class="empty">Loading tight range…</div></div>
-  </section>
 
   <aside class="right" id="detail">
     <div class="empty">Klik pool buat detail, chart, dan plan zap.</div>
@@ -138,7 +130,6 @@
   <button data-view="pools" data-m="pass">✅<span>Pass</span></button>
   <button data-view="pools" data-m="ping">📡<span>PING</span></button>
   <button data-view="pools" data-m="watch">★<span>Watch</span></button>
-  <button data-view="tight">🎯<span>Tight</span></button>
   <button data-view="portfolio">💼<span>Portfolio</span></button>
 </nav>
 <div class="actpanel hidden" id="actPanel"></div>
@@ -163,6 +154,6 @@
     }, 8000);
   })();
 </script>
-<script src="app.js?v=8"></script>
+<script src="app.js?v=9"></script>
 </body>
 </html>

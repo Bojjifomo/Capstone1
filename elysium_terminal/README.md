@@ -12,7 +12,6 @@ port sendiri, env sendiri.
 | **Zap ladder** | Slice sama lebar di bawah harga, isi 1:2:…:n, quote-only, cap budget, warning size vs TVL. v4 = satu `modifyLiquidities`. v3 = beberapa NFT, di-batch `multicall`. |
 | **Portfolio** | Posisi dibaca dari chain. **Satu baris per pembukaan**: dua posisi di pool yang sama tetap dua baris, masing-masing PnL, tombol, dan rule auto sendiri. v4 dari log Transfer + `ownerOf`. v3 dari `tokenOfOwnerByIndex` (dua NPM). Fee v3 = static-call `collect` (nggak ngirim tx). |
 | **Aksi** | **Close** · **Claim** · **Close+swap** (minOut = harga pool − fee − max loss) · **Re-entry** (range yang sama, quote saja, di harga sekarang) · **Cleanup**. Semua di-`eth_call` dulu, revert = batal. |
-| **Tight** | Range sempit di sekitar harga: swap + mint dalam satu klik, dari tab 🎯 Tight atau tombol 🎯 di detail pool mana pun yang tanpa hook. |
 | **⚙ Auto** | Per posisi: TP, SL, dan aksi kalau harga keluar range (atas / bawah masing-masing: diam, re-entry, atau close + swap). Jalan di proses server, bukan di tab. |
 | **Akses, PIN, practice** | Halaman cuma bisa dibuka dari **Mac ini dan device Tailscale** (Wi-Fi biasa ditolak kecuali `ELYSIUM_WEB_ALLOW_LAN=true`). Tanpa `ELYSIUM_WEB_PIN` semuanya langsung bisa trading; isi PIN kalau mau device Tailscale ditanya. `ELYSIUM_PRACTICE_MODE` default **true**. Key cuma dibaca Node. |
 | **Versi** | Commit yang lagi jalan tampil di kiri atas (hover: tanggal, branch). Launcher **ambil versi terbaru** (fast-forward) dan **ganti server lama** yang masih jalan. |
@@ -118,7 +117,7 @@ Approve: v4 dan swap Uniswap resmi lewat Permit2. v3 ElysiumSwap (mint + SwapRou
 **Tes** (offline nggak nyentuh jaringan; live sim cuma `eth_call`):
 
 ```bash
-python3 -m unittest elysium_terminal.tests.test_elysium_terminal elysium_terminal.tests.test_tight elysium_terminal.tests.test_auto elysium_terminal.tests.test_upgrades
+python3 -m unittest elysium_terminal.tests.test_elysium_terminal elysium_terminal.tests.test_auto elysium_terminal.tests.test_upgrades
 cd elysium_terminal/executor && node tests/test_offline.mjs
 cd elysium_terminal/executor && node tests/test_live_sim.mjs
 ```
@@ -137,22 +136,22 @@ cd elysium_terminal/executor && node tests/test_live_sim.mjs
 
 ## Data
 
-`elysium_terminal/data/` (gitignore): `activity.json`, `poolkeys.json`, `ids_<wallet>.json`, `settings.json`, `watchlist.json`, `ui_prefs.json`, `decisions.jsonl`, `closes.jsonl`, `rpc_usage.jsonl`, `groups.json` (NFT mana yang satu posisi), `auto.json` (rule + batas auto), `auto_log.jsonl`, `leftovers.json` (token yang belum kejual setelah close), `journal.jsonl` (posisi yang ditutup, buat 📊 Review), `flips.jsonl`, `narratives.jsonl` + `narrative/` (cache riset), `txfrom.json` (wallet per transaksi buat LP tape), `tight_config.json`, `tight_signals.json`.
+`elysium_terminal/data/` (gitignore): `activity.json`, `poolkeys.json`, `ids_<wallet>.json`, `settings.json`, `watchlist.json`, `ui_prefs.json`, `decisions.jsonl`, `closes.jsonl`, `rpc_usage.jsonl`, `groups.json` (NFT mana yang satu posisi), `auto.json` (rule + batas auto), `auto_log.jsonl`, `leftovers.json` (token yang belum kejual setelah close), `journal.jsonl` (posisi yang ditutup, buat 📊 Review), `flips.jsonl`, `narratives.jsonl` + `narrative/` (cache riset), `txfrom.json` (wallet per transaksi buat LP tape).
 
 ## Pool USDC, dibuka pakai USDC (default)
 
-Tabel pool, PING, search, dan tab Tight sekarang **cuma nampilin pool yang quote-nya USDC**, jadi ladder selalu dibuka pakai USDC (sama kayak RH Terminal yang USDG-only). Pool USDC/WHYPE juga masuk, karena quote-nya USDC. Pool HYPE / WHYPE mau muncul lagi: ⚙ Settings → Gate → **Quote pool = `USDC+HYPE`**. Posisi lu yang udah ada di pool HYPE tetap kelihatan di Portfolio dan semua tombolnya tetap jalan.
+Tabel pool, PING, dan search sekarang **cuma nampilin pool yang quote-nya USDC**, jadi ladder selalu dibuka pakai USDC (sama kayak RH Terminal yang USDG-only). Pool USDC/WHYPE juga masuk, karena quote-nya USDC. Pool HYPE / WHYPE mau muncul lagi: ⚙ Settings → Gate → **Quote pool = `USDC+HYPE`**. Posisi lu yang udah ada di pool HYPE tetap kelihatan di Portfolio dan semua tombolnya tetap jalan.
 
 Modal zap sekarang nunjukin **saldo quote wallet** (USDC, atau HYPE/WHYPE di pool HYPE) dan berapa yang dibutuhin ladder itu. Kalau kurang, tombol **Buka ladder** dikunci dan zap cepat ⚡ nolak sebelum ngirim apa pun, jadi nggak ada lagi error "wallet holds … ladder needs …" sesudah klik.
 
 ## Dari DLMM Flip Terminal dan LP Web (Des 2026)
 
-### 🔁 Flip bid-ask (per posisi, di ⚙ Auto atau tombol)
+### 🔁 Flip bid-ask (per posisi, dropdown flip atau tombol)
 
 - **bid → ask**: posisi quote-only lu (ladder / range) yang harganya udah turun **nembus semuanya** (100% token). Flip = close, token-nya **nggak dijual**, dibuka lagi sebagai range **bentuk sama** (jumlah range, lebar tick, pembagian isi) tepat **di atas harga**. Token-nya kejual jadi quote sendiri kalau harga balik naik.
 - **ask → bid**: posisi ask yang harganya naik nembus semuanya (100% quote lagi). Flip = close, buka lagi quote-only bentuk sama tepat di bawah harga.
 - Ladder satu baris = satu grup, jadi flip selalu nunggu **seluruh ladder** ketembus (sama dengan aturan Flip Terminal 23 Nov).
-- ⚙ Auto → **Flip bid-ask: off / alert / auto**. Kalau nyala, dia menggantikan aksi "harga turun" buat bid. `alert` = kabarin sekali (Telegram + 📡) dan tombol **🔁 Flip → ask** jadi hijau. `auto` = langsung kirim. Nunggu harga di luar selama "tahan di luar range", plus jeda dan batas per hari yang sama dengan aksi range.
+- Dropdown **flip: off / alert / auto** di baris posisi. Kalau nyala, dia menggantikan aksi "harga turun" buat bid. `alert` = kabarin sekali (Telegram + 📡) dan tombol **🔁 Flip → ask** jadi hijau. `auto` = langsung kirim. Nunggu harga di luar selama "tahan di luar range", plus jeda dan batas per hari yang sama dengan aksi range.
 - Sebelum kirim, executor baca posisinya **on-chain** lagi. Belum ketembus semua = nggak dikirim, dicoba di cek berikutnya (nggak dihitung gagal).
 - Baris hasil flip ditandai `ask`. Ask yang nunggu di atas harga itu normal: aksi "turun" nggak jalan di situ. Kalau ask nunggu lebih dari **12 jam** (`staleAskHours`) lu dikabarin sekali: di bawah sana nggak ada fee, pertimbangkan Close+swap.
 - PnL nyambung: deposit awal dibawa ke posisi baru (sama kayak re-entry), jadi TP/SL tetap ngukur dari modal awal.
@@ -219,33 +218,29 @@ Rebalance dua sisi (tutup, tukar separuh ke token, buka range di tengah harga) s
 
 Close, jual, dan buka itu transaksi terpisah. Tiap-tiap disimulasikan dulu. Kalau satu gagal, yang sebelumnya tidak dibatalkan, dan token yang sudah keluar ada di wallet (Cleanup bisa jual balik).
 
-## Tight range (dua sisi)
+## Auto per posisi (mirip DLMM Flip Terminal)
 
-Range sempit yang harganya di tengah. **Buka dari sini berarti sebagian quote ditukar ke token dulu**, jadi posisi langsung megang token. Kalau itu bukan yang lo mau, pakai zap ladder (quote saja) dan Re-entry.
+Tab 🎯 Tight sudah dibuang. Semua auto sekarang ada di **baris posisi di Portfolio**, tiga dropdown, masing-masing bisa nyala sendiri-sendiri:
 
-Angka %/jam di kartu itu **fee seluruh pool dibagi TVL**, bukan fee posisi lo, dan APR-nya cuma `%/jam × 24 × 365`. Target %/jam itu filter, bukan patokan aman.
+| Dropdown | Pilihan | Yang terjadi |
+| --- | --- | --- |
+| **auto TP** | off / TP +3% / +5% / +10% / +20% | PnL posisi itu ≥ target → close semua NFT-nya + jual token ke quote. Langsung, tanpa nunggu. |
+| **re-entry** | off / re-entry ≥ +5% di atas range | Harga naik keluar range (posisi jadi 100% quote, fee berhenti) dan sudah ≥ +5% di atas batas atas → close + buka bentuk yang sama lagi di bawah harga sekarang (quote saja). Nunggu entry check pool lolos dulu (harga 1 jam ≤ +5%), biar nggak masuk pas lagi pump. Tetap nyala sesudahnya. |
+| **flip** | off / alert (tanya dulu) / auto | Lihat 🔁 Flip bid-ask di atas. |
 
-Tab 🎯 Tight, atau tombol 🎯 tight di detail pool mana pun yang tanpa hook dan tanpa fee dinamis. Isi ukuran, lebar (% harga, total kiri + kanan), slippage. Satu klik: swap sebagian quote ke token lewat pool itu sendiri (minOut = harga pool − fee − slippage), lalu mint range di sekitar harga saat itu. Mint cuma pakai quote yang lo minta plus token hasil swap tadi. Lebar di-snap ke garis grid terdekat (`tickSpacing`).
+Posisi `ask` nggak punya re-entry (flip yang balikin dia jadi bid). Tiap dropdown cuma ngubah bagiannya sendiri, jadi pasang TP nggak mematikan flip. Semua off = rule dihapus.
 
-## ⚙ Auto per posisi
+**⋯ lainnya** di baris yang sama buka form lengkap: stop loss dan aksi kalau harga **turun** lewat range (diam / re-entry / close + swap) buat posisi yang nggak pakai flip.
 
-Tombol ⚙ Auto di tiap baris Portfolio (atau langsung di form buka tight):
+**⚙ Auto** di bar Portfolio: batas yang dipakai semua posisi (`data/auto.json`), rule yang lagi nyala, dan log keputusan terakhir.
 
-| Rule | Yang terjadi |
-| --- | --- |
-| Take profit / stop loss | PnL posisi itu lewat batas → close + swap ke quote. Langsung, tanpa nunggu. |
-| Harga **naik** lewat atas range | Posisi jadi 100% quote dan fee berhenti. Pilih: diam, re-entry, atau close + swap. |
-| Harga **turun** lewat bawah range | Posisi jadi 100% token. Pilih: diam, re-entry, atau close + swap. |
-
-Contoh yang sering dipakai: atas → re-entry (ngikutin harga naik; tidak ada yang perlu dijual karena sudah quote semua), bawah → close + swap (berhenti ngejar turun). Re-entry di sini sama persis dengan tombolnya: range yang sama, quote saja.
-
-Batas buat aksi range, di tab 🎯 Tight (`data/auto.json`):
-
+- **re-entry kalau harga di atas range ≥** (default 5%) dan **re-entry nunggu entry check lolos** (default nyala).
 - **tahan di luar range** (default 120 detik): harga yang cuma nyentuh tepi lalu balik tidak memicu apa-apa.
-- **jeda antar aksi** (600 detik) dan **maks per posisi per hari** (6).
+- **jeda antar aksi** (600 detik) dan **maks re-entry / flip per posisi per hari** (6).
 - **maks nilai posisi** ($2000): di atas itu auto tidak nyentuh.
-- **slippage swap** (100 bps) buat buka tight. Jual token saat re-entry / close + swap pakai max loss dari ⚙ Settings.
+- **kabarin ask yang nunggu lebih dari** (12 jam).
 - **⏸ Jeda semua auto**: satu tombol, juga ada di bar Portfolio.
+- Jual token saat re-entry / close + swap pakai max loss dari ⚙ Settings.
 
 Yang perlu lo tahu:
 

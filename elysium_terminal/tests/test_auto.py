@@ -137,6 +137,35 @@ class Decide(unittest.TestCase):
         self.assertEqual(auto.decide(r, row(state="above", posCount=5), self.G, 1000)["action"], "reentry")
 
 
+    def test_reentry_waits_until_price_is_far_enough_above(self):
+        r = self.rule(above="reentry", outSince=0, outSide="above")
+        near = auto.decide(r, row(state="above", abovePct=2.0), self.G, 1000)
+        self.assertEqual(near["action"], "none")
+        self.assertIn("+5%", near["reason"])
+        self.assertIsNone(near["patch"]["outSince"])          # the hold timer starts once past the line
+        self.assertEqual(auto.decide(r, row(state="above", abovePct=5.5), self.G, 1000)["action"], "reentry")
+        zero = {**self.G, "reentryAbovePct": 0}
+        self.assertEqual(auto.decide(r, row(state="above", abovePct=0.1), zero, 1000)["action"], "reentry")
+
+    def test_reentry_waits_for_the_pool_entry_check(self):
+        r = self.rule(above="reentry", outSince=0, outSide="above")
+        busy = row(state="above", abovePct=8.0, entryGates=["harga 1 jam +12% (maks +5%)"])
+        d = auto.decide(r, busy, self.G, 1000)
+        self.assertEqual(d["action"], "none")
+        self.assertIn("entry check", d["reason"])
+        loose = {**self.G, "respectEntryCheck": False}
+        self.assertEqual(auto.decide(r, busy, loose, 1000)["action"], "reentry")
+        # a TP still fires while re-entry waits
+        both = self.rule(tp=3, above="reentry", outSince=0, outSide="above")
+        self.assertEqual(auto.decide(both, {**busy, "pnlPct": 4}, self.G, 1000)["action"], "exit")
+
+    def test_new_limits_are_clamped(self):
+        g = auto.clean_global({"reentryAbovePct": "250", "respectEntryCheck": "0"})
+        self.assertEqual(g["reentryAbovePct"], 100)
+        self.assertFalse(g["respectEntryCheck"])
+        self.assertEqual(auto.clean_global({})["reentryAbovePct"], 5.0)
+
+
 class Runner(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

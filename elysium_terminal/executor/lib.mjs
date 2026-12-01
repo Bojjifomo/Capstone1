@@ -233,7 +233,7 @@ export async function balanceOf(provider, token, owner) {
 const sqrtAt = t => Math.pow(1.0001, t / 2);
 
 // Full width in percent of price, centered, snapped to the nearest grid lines with the current tick inside.
-// Same rounding as elysium_terminal/tight.py align_range.
+// Centered band snapped to the tick grid (used by the offline tests).
 export function alignRange(currentTick, spacing, widthPct) {
   const sp = Math.abs(Number(spacing)) || 0;
   const width = Number(widthPct);
