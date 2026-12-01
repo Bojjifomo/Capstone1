@@ -196,3 +196,42 @@ class Narrative(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ActivityLog(unittest.TestCase):
+    def setUp(self):
+        from elysium_terminal import feed
+        self.feed = feed
+        self.dir = tempfile.TemporaryDirectory()
+        feed.configure(Path(self.dir.name))
+
+    def tearDown(self):
+        self.feed._log = None
+        self.feed._items.clear()
+        self.dir.cleanup()
+
+    def test_finished_activity_survives_a_restart(self):
+        f = self.feed
+        a = f.start("closeswap", "Close+swap KNTQ", "KNTQ")
+        f.step(a, "close 3 NFT (fee ikut)")
+        f.step(a, "close: masuk 2.1s · fee 0.00002 HYPE", hash="0xabc", ok=True)
+        f.finish(a, {"ok": True, "hash": "0xabc"})
+        running = f.start("open", "Buka ladder X")
+        f.configure(Path(self.dir.name))              # restart: only the finished one comes back
+        got = f.recent()["items"]
+        self.assertEqual([x["title"] for x in got], ["Close+swap KNTQ"])
+        self.assertEqual(got[0]["status"], "done")
+        self.assertTrue(got[0]["steps"][-1]["ok"])
+        nxt = f.start("open", "Buka ladder Y")
+        self.assertGreater(nxt["id"], max(a["id"], running["id"]) - 1)
+        self.assertNotEqual(nxt["id"], a["id"])
+
+    def test_clear_keeps_running_ones(self):
+        f = self.feed
+        done = f.start("claim", "Claim A")
+        f.finish(done, {"ok": False, "error": "revert"})
+        live = f.start("open", "Buka B")
+        self.assertEqual(f.clear(), 1)
+        self.assertEqual([x["id"] for x in f.recent()["items"]], [live["id"]])
+        f.configure(Path(self.dir.name))
+        self.assertEqual(f.recent()["items"], [])
