@@ -535,3 +535,59 @@ class Jobs(unittest.TestCase):
         self.assertEqual([s["msg"] for s in got["steps"]], ["simulasi close 3…", "✓ close masuk block"])
         self.assertTrue(got["done"] and got["ok"])
         self.assertIn(job["id"], [j["id"] for j in node.jobs_view()])
+
+
+class Activity(unittest.TestCase):
+    def test_gap_and_last_swap(self):
+        now = 100_000 * 300.0
+        b = lambda m: int((now - m * 60) // 300 * 300)          # bucket m minutes ago
+        buckets = {b(5): [3, 0, 1.0], b(10): [1, 0, 1.0], b(100): [2, 0, 1.0], b(300): [1, 0, 1.0]}
+        a = activity.activity_stats(buckets, now, now - 7 * 3600, now - 4 * 60)
+        self.assertEqual(a["lastSwapMin"], 4.0)
+        self.assertGreater(a["maxGap6hMin"], 180)                # 300 -> 100 minutes ago, 5-min buckets
+        self.assertLess(a["maxGap6hMin"], 200)
+        self.assertEqual(a["swapsPerHour1h"], 4)
+
+    def test_only_what_the_index_saw_counts(self):
+        now = 100_000 * 300.0
+        a = activity.activity_stats({int((now - 120) // 300 * 300): [1, 0, 0.1]}, now, now - 600, now - 120)
+        self.assertLessEqual(a["maxGap6hMin"], 10)               # index runs 10 min: no 6 h gap invented
+        self.assertIsNone(a["feeTrend"])                          # 6 h not seen yet
+
+    def test_quiet_pool_waits(self):
+        v = filters.evaluate(row(activity={"maxGap6hMin": 130, "hoursSeen6h": 6, "lastSwapMin": 3}), CFG, time.time())
+        self.assertEqual(v["level"], "WAIT")
+        self.assertTrue(any(g.startswith("sepi") for g in v["gatesFailed"]))
+        self.assertEqual(filters.evaluate(row(activity={"maxGap6hMin": 12, "hoursSeen6h": 6}), CFG, time.time())["level"], "OPEN")
+
+    def test_pool_with_no_swaps_waits_once_index_ran(self):
+        self.assertEqual(filters.evaluate(row(activity=None, indexHours=3), CFG, time.time())["level"], "WAIT")
+        self.assertEqual(filters.evaluate(row(activity=None, indexHours=0.2), CFG, time.time())["level"], "OPEN")
+
+    def test_fading_and_part_time_flags(self):
+        v = filters.evaluate(row(activity={"maxGap6hMin": 10, "hoursSeen6h": 6, "feeTrend": 0.2,
+                                           "activeHours24h": 5, "hoursSeen24h": 24}), CFG, time.time())
+        self.assertEqual(v["level"], "CAREFUL")
+        self.assertTrue(any(f.startswith("fee turun") for f in v["flags"]))
+        self.assertTrue(any(f.startswith("aktif cuma") for f in v["flags"]))
+
+
+class DeadPoolAlerts(unittest.TestCase):
+    def test_ladder_events(self):
+        lad = {"pnlPct": 1, "rangePct": 50, "inRangeCount": 1, "indexHours": 6,
+               "activity": {"lastSwapMin": 125, "feeTrend": 0.1}}
+        rules = [e["rule"] for e in portfolio.exit_events(lad, CFG)]
+        self.assertIn("dead", rules)
+        self.assertIn("fading", rules)
+        lad["activity"] = {"lastSwapMin": 2, "feeTrend": 1.1}
+        self.assertEqual([e["rule"] for e in portfolio.exit_events(lad, CFG)], [])
+
+    def test_telegram_once_per_episode(self):
+        from rh_terminal import web
+        web._dead_sent.clear()
+        pf = lambda ev: {"rows": [{"pool": "0xp", "symbol": "VRAX", "valueUsd": 100, "pnlPct": 1, "events": ev}]}
+        dead = [{"rule": "dead", "msg": "pool sepi: nggak ada swap 130 menit"}]
+        self.assertEqual(len(web.dead_pool_alerts(pf(dead))), 1)
+        self.assertEqual(web.dead_pool_alerts(pf(dead)), [])           # still quiet: no repeat
+        web.dead_pool_alerts(pf([]))                                     # trades again
+        self.assertEqual(len(web.dead_pool_alerts(pf(dead))), 1)        # quiet again: new alert

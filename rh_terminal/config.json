@@ -18,7 +18,9 @@
     "minTvlUsd": 2000,
     "minMcapUsd": null,
     "minFeePctDay": 2,
-    "_minFeePctDay": "best of the 1h pace and the 24h figure, fees / TVL per day"
+    "_minFeePctDay": "best of the 1h pace and the 24h figure, fees / TVL per day",
+    "maxSwapGapMin": 60,
+    "_maxSwapGapMin": "WAIT when the pool went this many minutes without a swap in the last 6 h. Owner's wallet review (Dec 2026, 89 episodes): the gap at entry did not move PnL either way; 60 = the owner's own limit for a pool worth sitting in. null = off"
   },
   "flags": {
     "pump1hPct": 25,
@@ -29,7 +31,10 @@
     "nightEntryLocalHours": null,
     "_nightEntryLocalHours": "DLMM found night entries worse on Solana; no RH data yet. [0, 9] turns the flag on (WIB)",
     "utcOffsetHours": 7,
-    "cloneSymbol": true
+    "cloneSymbol": true,
+    "minFeeTrend": 0.33,
+    "minActiveHoursShare": 0.6,
+    "_activity": "minFeeTrend: fees last hour / average hour of 6 h. minActiveHoursShare: hours with a swap / hours seen (24 h)"
   },
   "position": {
     "defaultSizeUsd": 400,
@@ -61,7 +66,11 @@
     "alertBottomThirdOfRange": true,
     "alertFullyConverted": true,
     "takeProfitPct": null,
-    "stopLossPct": null
+    "stopLossPct": null,
+    "deadNoSwapMin": 120,
+    "deadFeeTrend": 0.25,
+    "alertDeadPoolTelegram": true,
+    "_dead": "open ladder: alert after deadNoSwapMin without a swap (Telegram once per episode), 'melambat' when this hour's fees < deadFeeTrend x the 6 h average (page only). Review: half the pools went 60 min quiet ~3.5 h after entry and those episodes still won 82%: quiet is slow money, not lost money, so this alerts and never closes."
   },
   "web": {
     "refreshMin": 2,

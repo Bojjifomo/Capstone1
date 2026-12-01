@@ -577,12 +577,44 @@ def flip_once(cfg: dict, wallet: str, pf: dict) -> list[dict]:
     return out
 
 
+_dead_sent: dict = {}          # pool -> rules already sent ("dead", "fading"), cleared when the pool trades again
+_dead_at = {"t": 0.0}
+
+
+def dead_pool_alerts(pf: dict) -> list[str]:
+    """Telegram once per episode when a pool under an open ladder goes quiet (the "fading" alert stays on the page)."""
+    out = []
+    live = set()
+    for r in pf.get("rows") or []:
+        live.add(r["pool"])
+        now_rules = {e["rule"]: e["msg"] for e in r.get("events") or [] if e["rule"] == "dead"}   # "fading": page only
+        sent = _dead_sent.setdefault(r["pool"], set())
+        for rule, msg in now_rules.items():
+            if rule not in sent:
+                sent.add(rule)
+                out.append(f"💤 {r['symbol']}: {msg} · ladder ${r['valueUsd'] or 0:,.0f}, PnL {r['pnlPct'] or 0:+.2f}%. "
+                           "Pertimbangin Close+swap / pindah ke pool yang lagi aktif.")
+        sent.intersection_update(now_rules)            # cleared rule: alert again next time it happens
+    for pool in [p for p in _dead_sent if p not in live]:
+        _dead_sent.pop(pool)
+    return out
+
+
 def _auto_loop(cfg: dict) -> None:
     while True:
         try:
             tw = node.trade_wallet()
+            watch_dead = (cfg.get("exits") or {}).get("alertDeadPoolTelegram") and time.time() - _dead_at["t"] >= 300
+            if tw.get("ok") and watch_dead and not (auto_load() or reentry_load()["pools"] or flip_load()["pools"]):
+                _dead_at["t"] = time.time()
+                for msg in dead_pool_alerts(portfolio_of(tw["address"], force=True)):
+                    notify(msg)
             if tw.get("ok") and (auto_load() or reentry_load()["pools"] or flip_load()["pools"]):
                 pf = portfolio_of(tw["address"], force=True)      # one chain read per check for all three
+                if watch_dead:
+                    _dead_at["t"] = time.time()
+                    for msg in dead_pool_alerts(pf):
+                        notify(msg)
                 acted = {x["pool"] for x in auto_exit_once(cfg, tw["address"], pf)}
                 left = lambda: {**pf, "rows": [r for r in pf["rows"] if r["pool"] not in acted]}   # one action per pool per check
                 acted |= {x["pool"] for x in reentry_once(cfg, tw["address"], left())}

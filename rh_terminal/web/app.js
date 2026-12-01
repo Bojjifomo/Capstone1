@@ -75,6 +75,16 @@ const short = a => a ? a.slice(0, 6) + "…" + a.slice(-4) : "";
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const EXPLORER = "https://robinhoodchain.blockscout.com";
 const txLink = h => h ? `<a href="${EXPLORER}/tx/${h}" target="_blank" rel="noopener">${h.slice(0, 10)}… ↗</a>` : "";
+// how steadily a pool trades (swap index): longest quiet stretch in 6 h, last swap, active hours
+function actLine(r, long) {
+  const a = r.activity;
+  if (!a) return long ? `<span class="neg">nggak ada swap selama index jalan (${(r.indexHours || 0).toFixed(1)} jam)</span>` : "";
+  const gap = a.maxGap6hMin, last = a.lastSwapMin;
+  const cls = gap == null ? "muted" : gap > 45 ? "neg" : gap > 20 ? "warn" : "pos";
+  const txt = `jeda maks ${gap == null ? "--" : Math.round(gap) + "m"} · swap terakhir ${last == null ? "--" : last < 1 ? "<1m" : Math.round(last) + "m"} lalu`;
+  if (!long) return `<span class="sub ${cls}" title="Jeda terlama tanpa swap dalam ${a.hoursSeen6h} jam terakhir, dan kapan swap terakhir">${txt}</span>`;
+  return `<span class="${cls}">⏱ ${txt}</span> · aktif ${a.activeHours24h}/${Math.min(24, Math.ceil(a.hoursSeen24h))} jam · ${a.swapsPerHour1h} swap jam ini${a.swapsPerHour6h != null ? ` (rata-rata ${a.swapsPerHour6h}/jam 6j)` : ""}${a.feeTrend != null ? ` · tren fee ${a.feeTrend}x` : ""}`;
+}
 const qchip = r => `<span class="qchip ${esc(r.quoteSymbol)}">${esc(r.quoteSymbol)}</span>`;
 const HRS = { "5m": 1 / 12, "1h": 1, "6h": 6, "24h": 24 };
 
@@ -304,7 +314,7 @@ function renderPools() {
       <td><span class="sym">${star}${icon}${esc(r.symbol)}${qchip(r)}${rank}</span><span class="sub">${sub} · …${r.pool.slice(-6)}</span></td>
       <td class="r"><span class="big">${mU(r.tvlUsd)}</span><span class="sub">vol ${mU(r.vol[w])}</span></td>
       <td class="r"><span class="big pos">${mU(r.fees[w])}</span><span class="sub">${fmtPct(r.feePctDay[w], 2)}/hari</span></td>
-      <td class="r"><span class="big pos">${fmtPct(fee1hPct, 2)}</span><span class="sub">${mU(r.fees["1h"])} · ${r.swaps["1h"] ?? "--"} swap</span></td>
+      <td class="r"><span class="big pos">${fmtPct(fee1hPct, 2)}</span><span class="sub">${mU(r.fees["1h"])} · ${r.swaps["1h"] ?? "--"} swap</span>${actLine(r)}</td>
       <td class="r"><span class="big">${mU(r.mcapUsd)}</span><span class="sub">${spark(r)} <span class="${cls(r.chg["24h"])}">${fmtPct(r.chg["24h"], 0, true)}</span></span></td>
       <td><span class="badge ${v.level}">● ${v.level} ${v.score > 0 ? "+" : ""}${v.score}</span><span class="reasons">${esc(reasons)}</span></td>
       <td>${zap}</td></tr>`;
@@ -343,6 +353,7 @@ function renderDetail(r, keepChart) {
     </div>
     <div class="vbox ${v.level}"><span class="lv">${v.level}</span>${label} <span class="muted">skor ${v.score > 0 ? "+" : ""}${v.score}</span></div>
     <ul class="rs">${li}</ul>
+    <div class="pinfo">${actLine(r, true)}</div>
     <div class="pinfo">Fee ${mU(r.fees["5m"])} / 5m · ${mU(r.fees["1h"])} / jam · ${mU(r.fees["24h"])} / 24j · ${r.swaps["1h"] ?? "--"} swap 1 jam${tx ? " · " + tx : ""}${r.sizeVsTvlPct != null ? ` · size ${r.sizeVsTvlPct}% dari TVL` : ""}</div>
     ${pg ? `<div class="pinfo">📡 <b>PING #${pg.rank}</b></div>` : ""}
     <div class="zapbig">

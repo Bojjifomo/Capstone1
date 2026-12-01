@@ -201,6 +201,10 @@ class Index:
         return max(0.0, min(KEEP, time.time() - self.started))
 
     def rows(self, min_swaps_24h: int = 1) -> list[dict]:
+        """See below; each row also carries "activity" (activity_stats: is this pool trading all the time?)."""
+        return self._rows(min_swaps_24h)
+
+    def _rows(self, min_swaps_24h: int) -> list[dict]:
         """One dict per quote pool with trades: key, last price, and per-window counts/volume/fees
         in USD (ETH converted at eth_usd)."""
         eth = self.eth_usd()
@@ -226,10 +230,45 @@ class Index:
                              "volUsd": vq * usd if usd else None, "feesUsd": fq * usd if usd else None}
             if win["24h"]["swaps"] < min_swaps_24h:
                 continue
+            last_blk = (p.get("last") or {}).get("block")
+            act = activity_stats(p["b"], now, self.started, self.ts_of(last_blk) if last_blk else None)
             out.append({"pool": pid, "key": key, "quoteSide": q, "quote": qaddr, "quoteUsd": usd,
-                        "last": p["last"], "win": win})
+                        "last": p["last"], "win": win, "activity": act})
         return out
 
     def pool_ids(self) -> set[str]:
         with self.lock:
             return {pid for pid in self.pools if self.keys.get(pid)}
+
+
+def activity_stats(buckets: dict, now: float, started: float | None, last_ts: float | None) -> dict:
+    """Is this pool trading all the time, or in bursts with hours of nothing in between?
+
+    buckets: {bucket start (5 min): [swaps, vol, fees]}. Only the part of a window the index has seen counts.
+      lastSwapMin    minutes since the last swap
+      maxGap6hMin    longest stretch without a swap in the last 6 h (5-minute resolution)
+      activeHours24h hours of the last 24 h (seen) with at least one swap, and hoursSeen24h
+      swapsPerHour1h / swapsPerHour6h, and feeTrend = fees last hour / average hour of the last 6 h
+    """
+    seen_from = max(now - 6 * 3600, started or 0)
+    act = sorted(int(b) for b, c in buckets.items() if c[0] and int(b) + BUCKET > seen_from)
+    edges = [seen_from] + [x for b in act for x in (b, b + BUCKET)] + [now]
+    gaps = [edges[i + 1] - edges[i] for i in range(0, len(edges) - 1, 2)]
+    hours_seen6 = max(0.0, (now - seen_from) / 3600)
+    from24 = max(now - 24 * 3600, started or 0)
+    hours = {int(b) // 3600 for b, c in buckets.items() if c[0] and int(b) + BUCKET > from24}
+    f1 = sum(c[2] for b, c in buckets.items() if int(b) + BUCKET > now - 3600)
+    f6 = sum(c[2] for b, c in buckets.items() if int(b) + BUCKET > now - 6 * 3600)
+    n1 = sum(c[0] for b, c in buckets.items() if int(b) + BUCKET > now - 3600)
+    n6 = sum(c[0] for b, c in buckets.items() if int(b) + BUCKET > seen_from)
+    full6 = hours_seen6 >= 5.9
+    return {
+        "lastSwapMin": round((now - last_ts) / 60, 1) if last_ts else None,
+        "maxGap6hMin": round(max(gaps) / 60, 1) if gaps else None,
+        "hoursSeen6h": round(hours_seen6, 2),
+        "activeHours24h": len(hours),
+        "hoursSeen24h": round(max(0.0, (now - from24) / 3600), 1),
+        "swapsPerHour1h": n1,
+        "swapsPerHour6h": round(n6 / hours_seen6, 1) if hours_seen6 >= 1 else None,
+        "feeTrend": round(f1 / (f6 / 6), 2) if full6 and f6 > 0 else None,
+    }

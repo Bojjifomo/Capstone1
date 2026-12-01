@@ -215,6 +215,18 @@ def exit_events(lad: dict, cfg: dict) -> list[dict]:
         ev.append({"kind": "alert", "rule": "bottomThird", "msg": f"harga di 1/3 bawah range ({rp:.0f}%)"})
     if x.get("alertFullyConverted") and rp is not None and rp < 0:
         ev.append({"kind": "alert", "rule": "converted", "msg": "harga lewat bawah semua slice: sekarang pegang token"})
+    # the pool going quiet under an open ladder (swap index): money that sits in a pool nobody trades earns nothing
+    a = lad.get("activity")
+    if a is not None or lad.get("indexHours", 0) >= 1:
+        if a is None:
+            ev.append({"kind": "alert", "rule": "dead", "msg": f"pool sepi: nggak ada swap selama {lad['indexHours']:.0f} jam index jalan"})
+        else:
+            n = x.get("deadNoSwapMin")
+            if n is not None and a.get("lastSwapMin") is not None and a["lastSwapMin"] >= n:
+                ev.append({"kind": "alert", "rule": "dead", "msg": f"pool sepi: nggak ada swap {a['lastSwapMin']:.0f} menit"})
+            t = x.get("deadFeeTrend")
+            if t is not None and a.get("feeTrend") is not None and a["feeTrend"] < t:
+                ev.append({"kind": "alert", "rule": "fading", "msg": f"pool melambat: fee jam ini {a['feeTrend']:.2f}x rata-rata 6 jam"})
     if x.get("takeProfitPct") is not None and pnl is not None and pnl >= x["takeProfitPct"]:
         ev.append({"kind": "close", "rule": "takeProfit", "msg": f"take profit: PnL {pnl:+.1f}% ≥ +{x['takeProfitPct']}%"})
     if x.get("stopLossPct") is not None and pnl is not None and pnl <= x["stopLossPct"]:
@@ -239,6 +251,11 @@ def portfolio(wallet: str, cfg: dict, data: Path, book, sides: dict | None = Non
     eth = book.ix.eth_usd()
     times = _block_times(data, [b for b in mint_blocks.values() if b])
     book.add_pools(pools)
+    try:
+        acts = {r["pool"]: r.get("activity") for r in book.ix.rows()}
+        index_hours = book.ix.coverage() / 3600
+    except Exception:
+        acts, index_hours = None, 0.0
     ladders: dict[str, dict] = {}
     for p in pos:
         k, sl = p["key"], s0.get(p["pool"])
@@ -315,6 +332,8 @@ def portfolio(wallet: str, cfg: dict, data: Path, book, sides: dict | None = Non
         # where the price sits: above the ladder (all quote), in it, or below (all token)
         g["state"] = ("in" if g["inRangeCount"] else "above" if f is not None and f > 1
                       else "below" if f is not None and f < 0 else "gap")
+        if acts is not None:
+            g["activity"], g["indexHours"] = acts.get(g["pool"]), index_hours
         g["events"] = exit_events(g, cfg)
         g["feePctDay"] = (g["feesUsd"] / g["valueUsd"] * 100 / (g["heldHours"] / 24)
                           if g["feesUsd"] and g["valueUsd"] and g["heldHours"] and g["heldHours"] > 0.25 else None)

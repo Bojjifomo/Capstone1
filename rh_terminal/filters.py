@@ -47,6 +47,23 @@ def evaluate(row: dict, cfg: dict, now: float, size_usd: float | None = None) ->
     if g.get("minFeePctDay") and (best is None or best < g["minFeePctDay"]):
         gates.append(f"feePace: {0 if best is None else best:.1f}%/day < {g['minFeePctDay']}%/day")
 
+    # Is it trading all the time? (swap index, 5-minute buckets.) A pool that goes an hour without a
+    # single swap earns nothing in that hour, however good its 24h total looks.
+    a = row.get("activity")
+    gap_max = g.get("maxSwapGapMin")
+    if gap_max is not None:
+        if a is None and (row.get("indexHours") or 0) >= 1:
+            gates.append(f"sepi: nggak ada swap selama {row['indexHours']:.0f} jam index jalan")
+        elif a and a.get("maxGap6hMin") is not None and a["maxGap6hMin"] > gap_max:
+            gates.append(f"sepi: jeda tanpa swap {a['maxGap6hMin']:.0f} menit dalam {a['hoursSeen6h']:.0f} jam terakhir (maks {gap_max:g})")
+    if a and f.get("minFeeTrend") is not None and a.get("feeTrend") is not None and a["feeTrend"] < f["minFeeTrend"]:
+        flags.append(f"fee turun: 1 jam terakhir {a['feeTrend']:.2f}x rata-rata 6 jam")
+    share = f.get("minActiveHoursShare")
+    if a and share is not None and a.get("hoursSeen24h", 0) >= 6:
+        seen = min(24, int(a["hoursSeen24h"] + 0.999))
+        if a["activeHours24h"] / seen < share:
+            flags.append(f"aktif cuma {a['activeHours24h']}/{seen} jam")
+
     chg = row.get("chg") or {}
     if f.get("pump1hPct") is not None and (chg.get("1h") or 0) >= f["pump1hPct"]:
         flags.append(f"pump1h {chg['1h']:+.0f}%")

@@ -138,6 +138,7 @@ class Book:
             "swaps": {w: (win.get(w) or {}).get("swaps") for w in ("5m", "1h", "24h")},
             "chg": (dx or {}).get("chg") or {}, "txns": (dx or {}).get("txns") or {},
             "icon": (dx or {}).get("icon"), "dex": bool(dx),
+            "activity": (act or {}).get("activity"), "indexHours": round(cov / 3600, 2),
         }
 
     def rows(self, watch: list[str] | None = None) -> dict:
