@@ -1,13 +1,10 @@
 {
   "_note": "Elysium Terminal defaults. Gates and flags are starting values, not a backtest: change them in Settings (data/settings.json).",
   "universe": {
-    "quotes": [
-      "USDC",
-      "HYPE",
-      "WHYPE"
-    ],
+    "quotes": "USDC",
     "minLpFeePct": 0.05,
-    "maxLpFeePct": 15
+    "maxLpFeePct": 15,
+    "_quotes": "USDC = cuma pool USDC (ladder dibuka pakai USDC) | USDC+HYPE = pool HYPE / WHYPE juga"
   },
   "scan": {
     "backfillHours": 1,

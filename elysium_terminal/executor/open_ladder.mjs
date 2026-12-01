@@ -51,7 +51,8 @@ try {
   const bal = native ? await balanceOf(pr, ZERO, owner) : await balanceOf(pr, quote, owner);
   const reserve = native ? GAS_RESERVE : 0n;
   if (bal < total + reserve) {
-    throw new Error(`wallet holds ${Number(bal) / 10 ** dec} ${native ? "HYPE" : quoteSymbol(quote)}, ladder needs ${Number(total + reserve) / 10 ** dec}`);
+    const sym = native ? "HYPE" : quoteSymbol(quote);
+    throw new Error(`saldo ${sym} kurang: wallet punya ${(Number(bal) / 10 ** dec).toPrecision(6)} ${sym}, ladder butuh ${(Number(total + reserve) / 10 ** dec).toPrecision(6)} ${sym}${native ? " (termasuk sisa gas)" : ""}. Isi ${sym} dulu, atau pilih pool ${sym === "USDC" ? "lain" : "USDC"}.`);
   }
   progress(`buka ladder ${plan.slices.length} slice, ${(Number(total) / 10 ** dec).toPrecision(5)} ${quoteSymbol(quote)}`);
   const steps = [];
