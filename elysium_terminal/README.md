@@ -18,6 +18,18 @@ port sendiri, env sendiri.
 | **Index health** | Chip ⛓ nulis jumlah pool v4/v3, jam histori, lag block, dan error kalau ada. Baris di bawah tabel: RPC publik vs Alchemy hari ini. |
 | **Data tambahan** | Umur pool, TVL + mcap dari DexScreener (chain `elysium`, udah dicek), APR dari fee 1 jam, jumlah trader 1 jam, nama hook v4 (sekali, disimpan di disk). Portfolio: nilai dalam $ dan HYPE, fee yang udah di-claim (log Collect v3) masuk PnL. |
 
+## Jual token abis close: rute terbaik
+
+Close+swap, re-entry, dan "jual sisa" dulu cuma jual di pool posisi itu sendiri. Masalahnya, pas lu close, likuiditas beli yang tadinya dari ladder lu ikut ketarik, jadi pool itu sering langsung tipis. Akibatnya semua ukuran jatuh lebih dari batas max loss dan token nyangkut di wallet.
+
+Sekarang, sebelum jual, terminal nge-quote semua pool v4 token itu yang kebaca di index (USDC, HYPE, WHYPE) pakai V4 Quoter (eth_call, gratis), terus jual di rute yang hasilnya paling gede:
+
+- pool posisi sendiri,
+- pool USDC lain buat token yang sama, atau
+- pool HYPE/WHYPE, terus HYPE-nya langsung dituker ke USDC lewat pool HYPE/USDC yang tebal.
+
+Pool posisi tetap dipakai kecuali rute lain bayar minimal 0,5% lebih banyak. Tiap hop tetap dijaga max loss vs harga pool-nya. Rute yang kepilih kelihatan di popup 📡, misalnya `rute terbaik: lewat pool HYPE (fee dinamis) → USDC ≈ 169.34 USDC vs 161.48 USDC di pool posisi`. Kalau tuker HYPE → USDC gagal, HYPE-nya tetap di wallet, nggak ada yang hilang.
+
 ## 📡 Aktivitas (pojok kanan bawah)
 
 Semua transaksi, dari klik maupun dari auto (buka ladder, close, claim, close+swap, re-entry, flip, cleanup, jual sisa token), muncul di popup pojok kanan bawah, mirip DLMM Flip Terminal. Tiap langkah kelihatan live: simulasi, terkirim, masuk (berapa detik + fee gas HYPE) dengan link tx-nya. ✓ hijau = masuk, ✗ merah = gagal plus alasannya.

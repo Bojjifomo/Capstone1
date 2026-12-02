@@ -235,3 +235,28 @@ class ActivityLog(unittest.TestCase):
         self.assertEqual([x["id"] for x in f.recent()["items"]], [live["id"]])
         f.configure(Path(self.dir.name))
         self.assertEqual(f.recent()["items"], [])
+
+
+class SellRoutes(unittest.TestCase):
+    def test_other_pools_of_the_same_token_busiest_first(self):
+        from elysium_terminal import web
+        tok, usdc, z = "0x" + "b" * 40, chain.USDC, chain.ZERO
+        main, p_hype, p_usdc, other = "0x" + "1" * 64, "0x" + "2" * 64, "0x" + "3" * 64, "0x" + "4" * 64
+        key = lambda c0, c1: {"currency0": c0, "currency1": c1, "fee": 10000, "tickSpacing": 200, "hooks": z}
+        win = lambda v: {"24h": {"volQuote": v}}
+
+        class Ix:
+            keys = {main: key(tok, usdc)}
+            def rows(self):
+                return [{"pool": main, "key": key(tok, usdc), "win": win(9e9), "quoteUsd": 1},
+                        {"pool": p_usdc, "key": key(tok, usdc), "win": win(1000), "quoteUsd": 1},
+                        {"pool": p_hype, "key": key(z, tok), "win": win(100), "quoteUsd": 70},          # $7000 > $1000
+                        {"pool": other, "key": key("0x" + "c" * 40, usdc), "win": win(1e9), "quoteUsd": 1},
+                        {"pool": "0x" + "5" * 40, "key": key(tok, usdc), "win": win(1e9), "quoteUsd": 1}]   # v3: skipped
+        old = web.STATE.get("ix")
+        web.STATE["ix"] = Ix()
+        try:
+            self.assertEqual(web.sell_routes(main), [p_hype, p_usdc])
+            self.assertEqual(web.sell_routes("0x" + "9" * 64), [])
+        finally:
+            web.STATE["ix"] = old
