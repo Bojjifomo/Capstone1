@@ -1,11 +1,13 @@
 // Sell the non-quote token of a pool back to USDC / HYPE / WHYPE.
-//   node swap.mjs --pool 0x.. --amount <raw|all> [--maxloss 5] [--dry-run --owner 0x..]
+//   node swap.mjs --pool 0x.. --amount <raw|all> [--maxloss 5] [--routes id,id,..] [--dry-run --owner 0x..]
 // minOut = pool price x (1 - fee) x (1 - maxloss). A worse sale reverts in simulation and is not sent.
+// --routes: other v4 pools of the same token. Each is quoted (V4 Quoter, eth_call) and the sale goes
+// where it returns the most, through HYPE / USDC and back to the position's quote if that pays more.
 import { pathToFileURL } from "node:url";
-import { args, done, fail, progress, tradeProvider, loadSigner, describePool, slot0, quoteSide, balanceOf, approvalTxs, erc20Approval,
+import { ethers, args, done, fail, progress, tradeProvider, loadSigner, describePool, slot0, quoteSide, quoteSymbol, balanceOf, approvalTxs, erc20Approval,
   receivedFromLogs, nativeDelta,
   swapCalldataV4, swapCalldataV3Router, swapCalldataV3Universal, sendTx, deadline, minOutFor, v3LpFee,
-  UNIVERSAL_ROUTER, ZERO } from "./lib.mjs";
+  UNIVERSAL_ROUTER, ZERO, USDC, WHYPE } from "./lib.mjs";
 
 // Exact-in swap through one pool, either direction. minOut = pool price x (1 - fee) x (1 - maxLossPct).
 // Returns what actually arrived (balance difference), not the quote.
@@ -81,7 +83,7 @@ export async function swapInPool({ signer, owner, desc, zeroForOne, amount, maxL
     note: left > 0n ? `jual ${Number(sell * 1000n / amount) / 10}% (sisanya bakal jatuh > ${maxLossPct}% di bawah harga pool); sisa token di wallet` : undefined };
 }
 
-export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, dry = false }) {
+export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, dry = false, routes = [] }) {
   const pr = signer ? signer.provider : tradeProvider();
   const desc = await describePool(pr, pool);
   const key = desc.key;
@@ -92,9 +94,101 @@ export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, d
   if (amount === "all" || amount == null) amount = await balanceOf(pr, token, owner);
   amount = BigInt(amount);
   if (amount <= 0n) return { skipped: "nothing to sell", steps: [] };
-  const r = await swapInPool({ signer, owner, desc, zeroForOne: token === key.currency0.toLowerCase(), amount, maxLossPct, dry, label: "sell token" });
-  return { ...r, quote };
+  const direct = () => swapInPool({ signer, owner, desc, zeroForOne: token === key.currency0.toLowerCase(), amount, maxLossPct, dry, label: "sell token" });
+  let plan = null;
+  try { plan = await bestRoute(pr, desc, token, quote, amount, routes); } catch (e) { plan = null; }
+  if (!plan || plan.same) return { ...(await direct()), quote };
+  progress(plan.text);
+  const r1 = await swapInPool({ signer, owner, desc: plan.desc, zeroForOne: token === plan.desc.key.currency0.toLowerCase(), amount, maxLossPct, dry, label: `sell token (${plan.via})` });
+  if (!plan.hop) return { ...r1, quote, route: plan.text };
+  const mid = dry ? plan.midOut : r1.received;
+  if (!mid || mid <= 0n) return { ...r1, quote, route: plan.text, received: 0n, note: `kejual ke ${quoteSymbol(plan.midToken)}, tapi jumlahnya nggak kebaca: cek wallet` };
+  progress(`tuker ${quoteSymbol(plan.midToken)} → ${quoteSymbol(quote)}`);
+  try {
+    const r2 = await swapInPool({ signer, owner, desc: plan.hop, zeroForOne: plan.midToken === plan.hop.key.currency0.toLowerCase(), amount: mid, maxLossPct, dry,
+      label: `swap ${quoteSymbol(plan.midToken)} → ${quoteSymbol(quote)}`, partial: false });
+    return { steps: [...r1.steps, ...r2.steps], hash: r2.hash || r1.hash, received: r2.received, tokenOut: quote, quote, sold: r1.sold, left: r1.left,
+      route: plan.text, note: r1.note };
+  } catch (e) {
+    // The token is sold; only the hop back failed. Nothing is lost: the HYPE / USDC stays in the wallet.
+    return { ...r1, quote, route: plan.text, received: 0n,
+      note: `token kejual ke ${quoteSymbol(plan.midToken)}, tapi tuker ke ${quoteSymbol(quote)} gagal (${String(e.message).slice(0, 120)}): ${quoteSymbol(plan.midToken)} ada di wallet` };
+  }
 }
+
+// Liquid HYPE / USDC pools (v4) for the second hop. Checked on chain Dec 2026 (TVL ≈ $886k, $155k, $120k).
+export const HOP_POOLS = [
+  "0x7bc032d75b742560db1a08dad3599623e39beae42856b592e132c0b498a62752",   // USDC / WHYPE
+  "0xf3ac4f8eedc7d6f26e56d6d41955216fe2a2530891a565e53db50e4b6d186573",   // USDC / HYPE
+  "0xb3032695ffb0a66e6342876dd2386835471466cb2bb70f341947d98a69e265cc",   // USDC / HYPE
+];
+export const V4_QUOTER = "0x379f556c5a748bd7cc9baf0f7a344094ac1814f5";
+const quoterIface = new ethers.Interface(["function quoteExactInputSingle(((address,address,uint24,int24,address),bool,uint128,bytes)) returns (uint256,uint256)"]);
+
+export async function quoteV4(pr, key, zeroForOne, amount) {
+  try {
+    const data = quoterIface.encodeFunctionData("quoteExactInputSingle", [[[key.currency0, key.currency1, key.fee, key.tickSpacing, key.hooks || ZERO], zeroForOne, amount, "0x"]]);
+    return quoterIface.decodeFunctionResult("quoteExactInputSingle", await pr.call({ to: V4_QUOTER, data }))[0];
+  } catch { return null; }
+}
+
+// Where `amount` of `token` returns the most `quote`: the position's own pool, another pool of the
+// same token, or a pool in the other quote (USDC <-> HYPE / WHYPE) followed by a hop. Quotes only.
+export async function bestRoute(pr, mainDesc, token, quote, amount, routes = []) {
+  const isQuote = a => [USDC, ZERO, WHYPE].includes(a);
+  const cands = [];
+  const seen = new Set();
+  for (const id of [mainDesc.pool, ...routes]) {
+    const pid = String(id || "").toLowerCase();
+    if (!/^0x[0-9a-f]{64}$/.test(pid) || seen.has(pid)) continue;
+    seen.add(pid);
+    let d;
+    try { d = pid === String(mainDesc.pool).toLowerCase() ? mainDesc : await describePool(pr, pid); } catch { continue; }
+    if (d.dex !== "v4") continue;
+    const c0 = d.key.currency0.toLowerCase(), c1 = d.key.currency1.toLowerCase();
+    if (c0 !== token && c1 !== token) continue;
+    const other = c0 === token ? c1 : c0;
+    if (!isQuote(other)) continue;
+    cands.push({ desc: d, other, main: pid === String(mainDesc.pool).toLowerCase() });
+  }
+  if (!cands.length) return null;
+  const hops = {};
+  const hopFor = async (from, amt) => {   // best pool from `from` to `quote` for amt
+    let best = null;
+    for (const id of HOP_POOLS) {
+      const d = hops[id] || (hops[id] = await describePool(pr, id).catch(() => null));
+      if (!d) continue;
+      const c0 = d.key.currency0.toLowerCase(), c1 = d.key.currency1.toLowerCase();
+      if (!((c0 === from && c1 === quote) || (c1 === from && c0 === quote))) continue;
+      const out = await quoteV4(pr, d.key, c0 === from, amt);
+      if (out && (!best || out > best.out)) best = { desc: d, out };
+    }
+    return best;
+  };
+  let best = null, mainOut = null;
+  for (const c of cands) {
+    const out = await quoteV4(pr, c.desc.key, token === c.desc.key.currency0.toLowerCase(), amount);
+    if (!out) continue;
+    let final = out, hop = null;
+    if (c.other !== quote) {
+      const h = await hopFor(c.other, out);
+      if (!h) continue;
+      final = h.out; hop = h.desc;
+    }
+    if (c.main) mainOut = final;
+    if (!best || final > best.final) best = { ...c, out, final, hop };
+  }
+  if (!best) return null;
+  // Stay in the position's pool unless another route pays at least 0.5% more.
+  if (best.main || (mainOut && best.final * 1000n <= mainOut * 1005n)) return { same: true };
+  const f = Number(best.desc.key.fee);
+  const fee = f & 0x800000 ? "fee dinamis" : `fee ${f / 1e4}%`;
+  const via = best.hop ? `pool ${quoteSymbol(best.other)} (${fee}) → ${quoteSymbol(quote)}` : `pool ${quoteSymbol(quote)} lain (${fee})`;
+  const gain = mainOut ? ` vs ${fmt(mainOut, quote)} di pool posisi` : " · pool posisi nggak bisa jual";
+  return { same: false, desc: best.desc, hop: best.hop, midToken: best.other, midOut: best.out, via,
+    text: `rute terbaik: lewat ${via} ≈ ${fmt(best.final, quote)}${gain}` };
+}
+const fmt = (raw, token) => `${(Number(raw) / 10 ** (token === USDC ? 6 : 18)).toPrecision(5)} ${quoteSymbol(token)}`;
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   const a = args();
@@ -112,7 +206,8 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       const bal = await balanceOf(pr, tok, owner);
       if (BigInt(amount) > bal) amount = bal;
     }
-    const r = await sellToken({ signer, owner, pool: String(a.pool), amount, maxLossPct: Number(a.maxloss || 5), dry });
+    const routes = String(a.routes || "").split(",").filter(Boolean);
+    const r = await sellToken({ signer, owner, pool: String(a.pool), amount, maxLossPct: Number(a.maxloss || 5), dry, routes });
     done({ ok: true, dryRun: dry, ...r });
   } catch (e) { fail(e); }
 }

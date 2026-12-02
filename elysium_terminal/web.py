@@ -279,10 +279,36 @@ def _key_args(pool: str) -> list[str]:
         return []
 
 
+def sell_routes(pool: str | None, limit: int = 8) -> list[str]:
+    """Other v4 pools of the same token with a USDC / HYPE / WHYPE side, busiest first, for the sale after a
+    close: the position's own pool is often thin right after its liquidity left (see executor/swap.mjs)."""
+    ix = STATE.get("ix")
+    if not ix or not pool:
+        return []
+    pool = pool.lower()
+    key = ix.keys.get(pool)
+    q = chain.quote_side(key) if key else None
+    if q is None:
+        return []
+    token = key["currency1" if q == 0 else "currency0"].lower()
+    out = []
+    for r in ix.rows():
+        k = r.get("key") or {}
+        pid = r["pool"].lower()
+        if pid == pool or len(pid) != 66 or token not in (str(k.get("currency0", "")).lower(), str(k.get("currency1", "")).lower()):
+            continue
+        out.append(((r["win"]["24h"]["volQuote"] or 0) * (r.get("quoteUsd") or 0), pid))
+    return [pid for _, pid in sorted(out, reverse=True)[:limit]]
+
+
 def run_trade(script: str, args: list[str], wallet: str, timeout: int = 600, pool: str | None = None,
               title: str | None = None, symbol: str | None = None, auto_: bool = False, kind: str | None = None) -> dict:
     """Run an executor script for this wallet. Each run is one 📡 activity; its steps stream in as they happen."""
     args = list(args) + (_key_args(pool) if pool else [])
+    if script in ("swap.mjs", "reenter.mjs") and pool and "--routes" not in args:
+        routes = sell_routes(pool)
+        if routes:
+            args += ["--routes", ",".join(routes)]
     if practice_mode():
         args += ["--dry-run", "--owner", wallet]
     act = feed.start(kind or script.replace(".mjs", ""), title or script, symbol, auto_, practice_mode())
