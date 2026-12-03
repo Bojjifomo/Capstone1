@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import auto, chain, depth, feed, filters, groups, journal, lptape, narrative, node, pools, portfolio, settings
+from . import auto, chain, depth, feed, filters, groups, journal, kyber, lptape, narrative, node, pools, portfolio, settings
 from .cli import DATA, append, env_report, load_config, load_env, make_index, notify, practice_mode
 
 STATIC = Path(__file__).resolve().parent / "web"
@@ -305,6 +305,11 @@ def run_trade(script: str, args: list[str], wallet: str, timeout: int = 600, poo
               title: str | None = None, symbol: str | None = None, auto_: bool = False, kind: str | None = None) -> dict:
     """Run an executor script for this wallet. Each run is one 📡 activity; its steps stream in as they happen."""
     args = list(args) + (_key_args(pool) if pool else [])
+    if script in ("swap.mjs", "reenter.mjs", "cleanup.mjs"):
+        tr = (getattr(Handler, "cfg", None) or {}).get("trade") or {}
+        for flag, key, dflt in (("--slippage", "slippagePct", 1), ("--via", "swapVia", "auto"), ("--maxbelow", "maxBelowMarketPct", 15)):
+            if flag not in args:
+                args += [flag, str(tr.get(key, dflt))]
     if script in ("swap.mjs", "reenter.mjs") and pool and "--routes" not in args:
         routes = sell_routes(pool)
         if routes:
@@ -599,8 +604,40 @@ def cleanup_list(wallet: str) -> list[dict]:
         pool = best["pool"] if best else seen[t]
         px = best["priceUsd"] if best else None
         dec = (meta.get(t) or {}).get("decimals", 18)
-        out.append({"token": t, "symbol": (meta.get(t) or {}).get("symbol"), "pool": pool,
-                    "valueUsd": raw / 10 ** dec * px if px else 0})
+        out.append({"token": t, "symbol": (meta.get(t) or {}).get("symbol"), "pool": pool, "raw": str(raw), "decimals": dec,
+                    "balance": raw / 10 ** dec, "priceUsd": px, "valueUsd": raw / 10 ** dec * px if px else 0})
+    return out
+
+
+def _pool_quote(pool: str) -> str:
+    ix = STATE.get("ix")
+    key = (ix.keys.get(pool.lower()) if ix else None) or {}
+    q = chain.quote_side(key) if key else None
+    return key["currency0" if q == 0 else "currency1"].lower() if q is not None else chain.USDC
+
+
+def swap_quote(tokens: list[dict], token: str, pct: float, slippage: float) -> dict:
+    """KyberSwap's quote for selling pct% of a wallet token into its pool's quote, vs the pool price."""
+    t = next((x for x in tokens if x["token"] == token.lower()), None)
+    if not t:
+        return {"ok": False, "error": "token nggak ada di wallet"}
+    raw = int(int(t["raw"]) * max(1.0, min(100.0, pct)) / 100)
+    qt = _pool_quote(t["pool"])
+    qdec = chain.DECIMALS.get(qt, 18)
+    qusd = 1.0 if qt == chain.USDC else (STATE["ix"].hype_usd() if STATE.get("ix") else None)
+    in_usd = raw / 10 ** t["decimals"] * t["priceUsd"] if t.get("priceUsd") else None
+    out = {"ok": True, "token": t["token"], "symbol": t.get("symbol"), "amount": raw / 10 ** t["decimals"], "inUsd": in_usd,
+           "quote": chain.QUOTE_SYMBOL.get(qt, "?"), "slippagePct": slippage}
+    try:
+        k = kyber.quote(t["token"], qt, raw)
+    except Exception as e:
+        return {**out, "kyber": None, "error": str(e)[:160]}
+    got = k["amountOut"] / 10 ** qdec
+    worst = got * (1 - slippage / 100)
+    out.update(kyber={"out": got, "min": worst, "dexes": k["dexes"], "gasUsd": k["gasUsd"]},
+               outUsd=got * qusd if qusd else None, minUsd=worst * qusd if qusd else None)
+    if in_usd and qusd:
+        out["belowPct"] = (1 - worst * qusd / in_usd) * 100
     return out
 
 
@@ -750,6 +787,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(STATE["tape"].pool(row, STATE["ix"], hours=hours, me=tw.get("address")))
             if u.path == "/api/activity":
                 return self._json(feed.recent())
+            if u.path in ("/api/swap/tokens", "/api/swap/quote"):
+                tw = node.trade_wallet() if node.key_configured() else {}
+                if not tw.get("ok"):
+                    return self._json({"ok": False, "error": "belum ada key: isi ELYSIUM_PRIVATE_KEY di elysium_terminal/.env"}, 400)
+                lst = cleanup_list(tw["address"])
+                tr = self.cfg["trade"]
+                if u.path == "/api/swap/tokens":
+                    return self._json({"ok": True, "tokens": lst, "slippagePct": tr.get("slippagePct", 1), "via": tr.get("swapVia", "auto"),
+                                       "maxBelowMarketPct": tr.get("maxBelowMarketPct", 15), "practice": practice_mode()})
+                return self._json(swap_quote(lst, q.get("token") or "", float(q.get("pct") or 100), float(q.get("slippage") or tr.get("slippagePct", 1))))
             if u.path == "/api/review":
                 days = float(q.get("days") or 0) or None
                 return self._json(journal.review(journal.load(DATA), days))
@@ -955,6 +1002,21 @@ class Handler(BaseHTTPRequestHandler):
                 append("closes.jsonl", {"ts": _now_iso(), "source": "web", "id": body.get("id"), "pool": body.get("pool"), "symbol": body.get("symbol"),
                                         "ids": ids, "rule": "claim" if claim else (body.get("rule") or "close"),
                                         **{k: res.get(k) for k in ("ok", "error", "hash", "practice")}})
+                return self._json(res)
+            if self.path == "/api/trade/swap":
+                t = next((x for x in cleanup_list(wallet) if x["token"] == str(body.get("token") or "").lower()), None)
+                if not t:
+                    return self._json({"ok": False, "error": "token ini nggak ada di wallet (atau belum pernah dipegang posisi)"}, 400)
+                pct = max(1.0, min(100.0, float(body.get("pct") or 100)))
+                slip = max(0.05, min(50.0, float(body.get("slippage") or cfg["trade"].get("slippagePct", 1))))
+                args = ["--pool", t["pool"], "--amount", "all" if pct >= 100 else f"{pct:g}%", "--slippage", f"{slip:g}",
+                        "--maxloss", str(cfg["trade"]["maxLossPct"])]
+                if body.get("via") in ("auto", "kyber", "pool"):
+                    args += ["--via", body["via"]]
+                res = run_trade("swap.mjs", args, wallet, 300, pool=t["pool"], kind="swap", symbol=t.get("symbol"),
+                                title=f"Swap {t.get('symbol') or t['token'][:8]} {pct:g}% → {chain.QUOTE_SYMBOL.get(_pool_quote(t['pool']), 'quote')}")
+                append("closes.jsonl", {"ts": _now_iso(), "source": "web", "rule": "swap", "token": t["token"],
+                                        **{k: res.get(k) for k in ("ok", "error", "hash", "received", "practice")}})
                 return self._json(res)
             if self.path == "/api/trade/cleanup":
                 lst = cleanup_list(wallet)

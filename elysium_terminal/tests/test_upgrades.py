@@ -260,3 +260,27 @@ class SellRoutes(unittest.TestCase):
             self.assertEqual(web.sell_routes("0x" + "9" * 64), [])
         finally:
             web.STATE["ix"] = old
+
+
+class SwapQuote(unittest.TestCase):
+    def test_kyber_quote_minus_slippage_vs_pool_price(self):
+        from elysium_terminal import kyber, web
+        tok = "0x" + "b" * 40
+        row = {"token": tok, "symbol": "TKN", "pool": "0x" + "1" * 64, "raw": str(10 ** 21), "decimals": 18,
+               "balance": 1000.0, "priceUsd": 0.1, "valueUsd": 100.0}
+        old = kyber.quote
+        kyber.quote = lambda a, b, amt: {"amountOut": 49_000_000 * amt // (5 * 10 ** 20), "amountInUsd": None, "dexes": ["uniswap-v4"], "gasUsd": 0.02}
+        try:
+            r = web.swap_quote([row], tok, 50, 2)              # half: 500 TKN = $50 at the pool price
+            self.assertTrue(r["ok"])
+            self.assertAlmostEqual(r["kyber"]["out"], 49.0)
+            self.assertAlmostEqual(r["kyber"]["min"], 48.02)
+            self.assertAlmostEqual(r["belowPct"], (1 - 48.02 / 50) * 100)
+            self.assertEqual(r["quote"], "USDC")
+            self.assertFalse(web.swap_quote([row], "0x" + "c" * 40, 100, 1)["ok"])
+            kyber.quote = lambda *a: (_ for _ in ()).throw(RuntimeError("KyberSwap: no route"))
+            r = web.swap_quote([row], tok, 100, 1)
+            self.assertIsNone(r["kyber"])
+            self.assertIn("no route", r["error"])
+        finally:
+            kyber.quote = old

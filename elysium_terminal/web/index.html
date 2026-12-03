@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="icon.png">
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Elysium Terminal</title>
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
 <header class="top">
@@ -108,12 +108,12 @@
           <th class="r">PNL<small>$ · % · nilai · fee</small></th>
           <th>RANGE<small>mcap bawah ▮ atas · posisi harga</small></th>
           <th>STATUS<small>alert · range</small></th>
-          <th><button class="btn" id="cleanupBtn" title="Jual sisa token di wallet ke USDC/HYPE">Cleanup</button> <button class="btn" id="reviewBtn" title="Hasil posisi yang udah ditutup, per koin dan per aturan filter">📊 Review</button></th>
+          <th><button class="btn" id="swapBtn" title="Jual token di wallet ke USDC lewat KyberSwap / Uniswap, slippage bisa diatur">🔁 Swap</button> <button class="btn" id="cleanupBtn" title="Jual sisa token di wallet ke USDC/HYPE">Cleanup</button> <button class="btn" id="reviewBtn" title="Hasil posisi yang udah ditutup, per koin dan per aturan filter">📊 Review</button></th>
         </tr></thead>
         <tbody></tbody>
       </table>
       <div class="cards" id="pfCards"></div>
-      <div class="phoneonly cleanrow"><button class="btn" id="cleanupBtn2">🧹 Cleanup wallet</button> <button class="btn" id="reviewBtn2">📊 Review</button></div>
+      <div class="phoneonly cleanrow"><button class="btn" id="swapBtn2">🔁 Swap</button> <button class="btn" id="cleanupBtn2">🧹 Cleanup wallet</button> <button class="btn" id="reviewBtn2">📊 Review</button></div>
       <div class="empty" id="pfEmpty">Isi wallet lalu Load. Tanpa private key: cuma baca.</div>
     </div>
     <div class="note" id="pfRules"></div>
@@ -154,6 +154,6 @@
     }, 8000);
   })();
 </script>
-<script src="app.js?v=10"></script>
+<script src="app.js?v=11"></script>
 </body>
 </html>

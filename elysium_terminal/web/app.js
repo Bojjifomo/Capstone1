@@ -62,6 +62,7 @@ const fmtEth = v => {
   if (a === 0) return "H0";
   return s + "H" + tiny(a);
 };
+const fmtNum = v => v == null || !isFinite(v) ? "--" : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(2) + "M" : Math.abs(v) >= 1e3 ? v.toLocaleString("en-US", { maximumFractionDigits: 0 }) : Math.abs(v) >= 1 ? v.toFixed(2) : v.toPrecision(3);
 const fmtPct = (v, d = 1, sign = false) => v == null || !isFinite(v) ? "--" : (sign && v > 0 ? "+" : "") + v.toFixed(d) + "%";
 const ethUsd = () => (state.data && state.data.ethUsd) || (state.pf && state.pf.ethUsd) || null;
 // Every dollar amount goes through mU, so the $ / H switch changes the whole page.
@@ -1080,6 +1081,92 @@ document.addEventListener("click", e => {
   activity.paint();
 });
 
+// ---------- 🔁 swap: sell a wallet token like on KyberSwap / Uniswap ----------
+// The server quotes KyberSwap (aggregator across every DEX on Elysium); the executor compares it with the
+// Uniswap pools and fills at the better one, at the quote minus the slippage you pick, or reverts.
+const sw = { tokens: [], token: null, pct: 100, slip: 1, seq: 0, timer: null, info: null };
+async function openSwap(token) {
+  $("#modalCard").classList.remove("wide");
+  $("#modalCard").innerHTML = `<h3>🔁 Swap</h3><p class="muted">Baca token di wallet…</p>`;
+  $("#modal").classList.remove("hidden");
+  let d;
+  try { d = await getJson("/api/swap/tokens", null, 30000); } catch (e) { $("#modalCard").innerHTML = `<h3>🔁 Swap</h3><p class="neg">${esc(e.message)}</p><div class="acts"><button class="btn" onclick="closeModal()">Tutup</button></div>`; return; }
+  if (!d.ok) { $("#modalCard").innerHTML = `<h3>🔁 Swap</h3><p class="neg">${esc(d.error)}</p><div class="acts"><button class="btn" id="swClose">Tutup</button></div>`; $("#swClose").onclick = closeModal; return; }
+  sw.info = d;
+  sw.tokens = (d.tokens || []).slice().sort((a, b) => (b.valueUsd || 0) - (a.valueUsd || 0));
+  sw.slip = +store.get("swapSlip", d.slippagePct || 1);
+  sw.token = token || (sw.tokens[0] && sw.tokens[0].token) || null;
+  sw.pct = 100;
+  paintSwap();
+}
+function paintSwap() {
+  const d = sw.info;
+  if (!sw.tokens.length) {
+    $("#modalCard").innerHTML = `<h3>🔁 Swap</h3><p class="muted">Nggak ada token sisa di wallet (selain USDC / HYPE). Token yang muncul di sini: yang pernah dipegang posisi lu dan masih ada saldonya.</p><div class="acts"><button class="btn" id="swClose">Tutup</button></div>`;
+    $("#swClose").onclick = closeModal; return;
+  }
+  const opts = sw.tokens.map(t => `<option value="${t.token}" ${t.token === sw.token ? "selected" : ""}>${esc(t.symbol || t.token.slice(0, 8))} · ${fmtNum(t.balance)} · ${t.valueUsd ? mU(t.valueUsd) : "harga ?"}</option>`).join("");
+  const chip = (attr, v, cur, label) => `<button class="btn mini ${+v === +cur ? "go" : ""}" ${attr}="${v}">${label}</button>`;
+  $("#modalCard").innerHTML = `<h3>🔁 Swap <span class="muted">${d.practice ? "PRACTICE: cuma simulasi" : "LIVE"}</span></h3>
+    <div class="aform">
+      <label>Jual <select id="swTok">${opts}</select></label>
+      <label>Berapa <span class="swchips">${[25, 50, 75, 100].map(v => chip("data-swpct", v, sw.pct, v === 100 ? "MAX" : v + "%")).join(" ")}</span></label>
+      <label>Slippage <span class="swchips">${[0.5, 1, 3, 5, 10].map(v => chip("data-swslip", v, sw.slip, v + "%")).join(" ")}
+        <input id="swSlip" value="${sw.slip}" inputmode="decimal" style="width:60px"> %</span></label>
+    </div>
+    <div id="swQuote" class="swquote muted">quote…</div>
+    <p class="muted small">Dijual ke quote pool token itu (USDC). KyberSwap nyari rute terbaik di semua DEX Elysium; terminal bandingin sama pool Uniswap dan pakai yang lebih gede.
+      Transaksi batal kalau hasilnya di bawah quote − slippage, atau quote-nya > ${d.maxBelowMarketPct}% di bawah harga pool (rute rusak). Ubah default di ⚙ → Swap.</p>
+    <div class="acts"><button class="btn go" id="swGo">Swap</button><span class="spacer"></span><button class="btn" id="swClose">Tutup</button></div>`;
+  $("#swClose").onclick = closeModal;
+  $("#swTok").onchange = e => { sw.token = e.target.value; quoteSwap(); };
+  $("#swSlip").oninput = e => { const v = parseFloat(e.target.value); if (v > 0 && v <= 50) { sw.slip = v; store.set("swapSlip", v); quoteSwap(true); } };
+  $("#modalCard").querySelectorAll("[data-swpct]").forEach(b => b.onclick = () => { sw.pct = +b.dataset.swpct; paintSwap(); });
+  $("#modalCard").querySelectorAll("[data-swslip]").forEach(b => b.onclick = () => { sw.slip = +b.dataset.swslip; store.set("swapSlip", sw.slip); paintSwap(); });
+  $("#swGo").onclick = doSwap;
+  quoteSwap();
+}
+function quoteSwap(debounce) {
+  clearTimeout(sw.timer);
+  sw.timer = setTimeout(async () => {
+    const seq = ++sw.seq, el = $("#swQuote");
+    if (!el) return;
+    el.innerHTML = `<span class="spin">⏳</span> quote KyberSwap…`;
+    let r;
+    try { r = await getJson(`/api/swap/quote?token=${sw.token}&pct=${sw.pct}&slippage=${sw.slip}`, null, 30000); } catch (e) { r = { ok: false, error: e.message }; }
+    if (seq !== sw.seq || !$("#swQuote")) return;
+    sw.last = r;
+    if (!r.ok || !r.kyber) {
+      $("#swQuote").innerHTML = `<span class="warn">KyberSwap: ${esc(r.error || "nggak ada rute")}</span><br><span class="muted">Swap tetap bisa: terminal jual lewat pool Uniswap (batas ${esc(String(sw.info.maxBelowMarketPct))}% / max loss).</span>`;
+      return;
+    }
+    const k = r.kyber, bad = r.belowPct != null && r.belowPct > sw.info.maxBelowMarketPct;
+    $("#swQuote").innerHTML = `<div class="swbig">${fmtNum(r.amount)} ${esc(r.symbol || "")} ${r.inUsd ? `<span class="muted">(${mU(r.inUsd)} di harga pool)</span>` : ""}</div>
+      <div class="swbig">→ <b>${fmtNum(k.out)} ${esc(r.quote)}</b> ${r.outUsd != null ? `<span class="muted">${mU(r.outUsd)}</span>` : ""}</div>
+      <div>minimal diterima <b>${fmtNum(k.min)} ${esc(r.quote)}</b> (slippage ${r.slippagePct}%)${r.belowPct != null ? ` · <span class="${bad ? "neg" : r.belowPct > 5 ? "warn" : "pos"}">${r.belowPct > 0 ? r.belowPct.toFixed(1) + "% di bawah" : "di atas"} harga pool</span>` : ""}</div>
+      <div class="muted">rute KyberSwap: ${esc((k.dexes || []).join(", ") || "?")}${k.gasUsd ? ` · gas ≈ ${mU(k.gasUsd)}` : ""}</div>
+      ${bad ? `<div class="neg">Quote ini kejauhan di bawah harga pool: KyberSwap nggak dipakai, terminal coba lewat pool Uniswap.</div>` : ""}`;
+  }, debounce ? 450 : 0);
+}
+async function doSwap() {
+  const t = sw.tokens.find(x => x.token === sw.token), r = sw.last;
+  if (!t || !guard()) return;
+  const msg = `Swap ${sw.pct === 100 ? "SEMUA" : sw.pct + "%"} ${t.symbol || ""}${r && r.kyber ? ` → ≈ ${fmtNum(r.kyber.out)} ${r.quote} (minimal ${fmtNum(r.kyber.min)})` : ""}?\n\nSlippage ${sw.slip}%. Dikirim pakai key di .env.`;
+  if (!practice() && !confirm(msg)) return;
+  const b = $("#swGo");
+  b.disabled = true; b.textContent = "jalan…";
+  activity.kick();
+  try {
+    const s = await trade.call("/api/trade/swap", { token: sw.token, pct: sw.pct, slippage: sw.slip });
+    if (!s.ok) throw new Error(s.error);
+    const q = r && r.quote;
+    toast(s.dryRun ? `🧪 swap ${t.symbol} disimulasikan${s.note ? ": " + s.note : ""}` : `✓ ${t.symbol} kejual${s.received ? "" : ""}${s.route ? " · " + s.route : ""}`);
+    closeModal();
+    if (state.wallet) loadPortfolio();
+  } catch (e) { alert("Swap gagal: " + e.message); b.disabled = false; b.textContent = "Swap"; }
+  activity.kick();
+}
+
 // ---------- 📊 review + journal ----------
 async function openReview(days) {
   days = days == null ? +store.get("reviewDays", 30) : days;
@@ -1364,6 +1451,8 @@ const onPfClick = e => {
 $("#positions tbody").addEventListener("click", onPfClick);
 $("#pfCards").addEventListener("click", onPfClick);
 $("#cleanupBtn").onclick = () => cleanupWallet($("#cleanupBtn"));
+$("#swapBtn").onclick = () => openSwap();
+$("#swapBtn2").onclick = () => openSwap();
 $("#cleanupBtn2").onclick = () => cleanupWallet($("#cleanupBtn2"));
 $("#reviewBtn").onclick = () => openReview();
 $("#reviewBtn2").onclick = () => openReview();

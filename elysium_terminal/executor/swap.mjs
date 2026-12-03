@@ -1,5 +1,10 @@
 // Sell the non-quote token of a pool back to USDC / HYPE / WHYPE.
-//   node swap.mjs --pool 0x.. --amount <raw|all> [--maxloss 5] [--routes id,id,..] [--dry-run --owner 0x..]
+//   node swap.mjs --pool 0x.. --amount <raw|all|NN%> [--slippage 1] [--via auto|kyber|pool] [--maxbelow 15]
+//                 [--maxloss 5] [--routes id,id,..] [--dry-run --owner 0x..]
+// Like a swap on KyberSwap or Uniswap: KyberSwap's aggregator (keyless, chain slug "elysium") quotes the
+// sale across every DEX on Elysium, and the order fills at that quote minus --slippage or reverts.
+// It is compared with the Uniswap pools below and the better one is used (--via auto). A quote more
+// than --maxbelow % under the position pool's price is refused (a rugged or broken route).
 // minOut = pool price x (1 - fee) x (1 - maxloss). A worse sale reverts in simulation and is not sent.
 // --routes: other v4 pools of the same token. Each is quoted (V4 Quoter, eth_call) and the sale goes
 // where it returns the most, through HYPE / USDC and back to the position's quote if that pays more.
@@ -59,6 +64,9 @@ export async function swapInPool({ signer, owner, desc, zeroForOne, amount, maxL
     r = await sendTx(signer, { ...tx, to, label }, { dryRun: dry, from: owner, retries: 3 });
   } catch (e) {
     if (!partial || !/would revert/.test(e.message)) throw e;
+    // A revert because the wallet does not hold the amount is not a thin pool: say so.
+    const held = await balanceOf(pr, tokenIn, owner);
+    if (held < amount) throw new Error(`${label}: saldo ${tokenIn === ZERO ? "HYPE" : "token"} di wallet kurang (punya ${held}, mau jual ${amount})`);
     // The whole amount would land more than maxLoss under the pool price (thin pool, big ladder):
     // sell the biggest part that stays inside it. Binary search on simulations, nothing sent.
     let lo = 0n, hi = amount;
@@ -83,7 +91,7 @@ export async function swapInPool({ signer, owner, desc, zeroForOne, amount, maxL
     note: left > 0n ? `jual ${Number(sell * 1000n / amount) / 10}% (sisanya bakal jatuh > ${maxLossPct}% di bawah harga pool); sisa token di wallet` : undefined };
 }
 
-export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, dry = false, routes = [] }) {
+export async function sellViaPools({ signer, owner, pool, amount, maxLossPct = 5, dry = false, routes = [] }) {
   const pr = signer ? signer.provider : tradeProvider();
   const desc = await describePool(pr, pool);
   const key = desc.key;
@@ -114,6 +122,108 @@ export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, d
     return { ...r1, quote, route: plan.text, received: 0n,
       note: `token kejual ke ${quoteSymbol(plan.midToken)}, tapi tuker ke ${quoteSymbol(quote)} gagal (${String(e.message).slice(0, 120)}): ${quoteSymbol(plan.midToken)} ada di wallet` };
   }
+}
+
+// ----------------------------------------------------------- KyberSwap ----
+export const KYBER_API = "https://aggregator-api.kyberswap.com/elysium/api/v1";   // chain slug, not the id
+const KYBER_CLIENT = "elysium-terminal";                                          // required header, not a secret
+const KYBER_NATIVE = "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE";
+const kyberAddr = a => String(a).toLowerCase() === ZERO ? KYBER_NATIVE : a;
+
+async function kyberCall(path, body) {
+  const r = await fetch(KYBER_API + path, {
+    method: body ? "POST" : "GET", body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(25000),
+    headers: { "Content-Type": "application/json", Accept: "application/json", "x-client-id": KYBER_CLIENT },
+  });
+  let j = null;
+  try { j = await r.json(); } catch { /* below */ }
+  // A 200 with a non-zero code is still a failure ("no route").
+  if (!j || j.code !== 0) throw new Error(`KyberSwap: ${(j && j.message) || "HTTP " + r.status}`);
+  return j.data;
+}
+
+export async function kyberQuote(tokenIn, tokenOut, amountIn) {
+  const d = await kyberCall(`/routes?tokenIn=${kyberAddr(tokenIn)}&tokenOut=${kyberAddr(tokenOut)}&amountIn=${amountIn}&gasInclude=true`);
+  const rs = d && d.routeSummary;
+  if (!rs || !rs.amountOut || !d.routerAddress) throw new Error("KyberSwap: no route");
+  const pools = (rs.route || []).flat().map(h => h && h.exchange).filter(Boolean);
+  return { routeSummary: rs, router: d.routerAddress, out: BigInt(rs.amountOut), dexes: [...new Set(pools)] };
+}
+
+async function kyberBuild(routeSummary, owner, slippagePct) {
+  const d = await kyberCall("/route/build", {
+    routeSummary, sender: owner, recipient: owner,
+    slippageTolerance: Math.max(1, Math.round(slippagePct * 100)),   // basis points
+    deadline: Math.floor(Date.now() / 1000) + 1200, source: KYBER_CLIENT,
+  });
+  if (!d || !d.data || !d.routerAddress) throw new Error("KyberSwap: no calldata");
+  return { to: d.routerAddress, data: d.data, value: BigInt(d.transactionValue || 0), minOut: d.amountOut ? BigInt(d.amountOut) * BigInt(Math.round((100 - slippagePct) * 100)) / 10000n : null };
+}
+
+async function kyberSell({ signer, owner, token, quote, amount, k, slippagePct, dry }) {
+  const pr = signer ? signer.provider : tradeProvider();
+  const steps = [];
+  const tx = await kyberBuild(k.routeSummary, owner, slippagePct);
+  for (const t of await erc20Approval(pr, owner, token, tx.to, amount, "approve token → KyberSwap")) steps.push(dry ? { label: t.label, needed: true } : await sendTx(signer, t));
+  if (dry && steps.length) return { steps, via: "kyber", expected: k.out, note: "approve ke KyberSwap belum ada, jadi swap-nya belum disimulasikan" };
+  const nativeBefore = quote === ZERO ? await balanceOf(pr, ZERO, owner) : 0n;
+  const r = await sendTx(signer, { ...tx, label: "swap KyberSwap" }, { dryRun: dry, from: owner, retries: 3 });
+  steps.push(r);
+  const got = dry ? null : quote === ZERO ? await nativeDelta(pr, owner, r, nativeBefore) : receivedFromLogs(r.logs, owner, [quote])[quote];
+  return { steps, hash: r.hash, received: got, expected: k.out, tokenOut: quote, sold: amount, left: 0n, via: "kyber" };
+}
+
+const human = (raw, tok) => (Number(raw) / 10 ** (tok === USDC ? 6 : 18)).toPrecision(5) + " " + quoteSymbol(tok);
+
+// The sale used by close+swap, re-entry, leftovers, Cleanup and the Swap button.
+export async function sellToken({ signer, owner, pool, amount, maxLossPct = 5, dry = false, routes = [],
+  slippagePct = 1, via = "auto", maxBelowPct = 15 }) {
+  const pr = signer ? signer.provider : tradeProvider();
+  const desc = await describePool(pr, pool);
+  const q = quoteSide(desc.key);
+  if (q === null) throw new Error("pool has no USDC / HYPE side");
+  const token = (q === 0 ? desc.key.currency1 : desc.key.currency0).toLowerCase();
+  const quote = (q === 0 ? desc.key.currency0 : desc.key.currency1).toLowerCase();
+  if (amount === "all" || amount == null) amount = await balanceOf(pr, token, owner);
+  amount = BigInt(amount);
+  if (amount <= 0n) return { skipped: "nothing to sell", steps: [] };
+  const pools = () => sellViaPools({ signer, owner, pool, amount, maxLossPct, dry, routes });
+  if (via === "pool") return pools();
+
+  let k = null, kErr = null;
+  try { k = await kyberQuote(token, quote, amount); } catch (e) { kErr = e.message; }
+  if (!k) {
+    if (via === "kyber") throw new Error(kErr || "KyberSwap: no route");
+    progress(`KyberSwap nggak ada rute (${String(kErr).slice(0, 80)}), pakai pool Uniswap`);
+    return pools();
+  }
+  // What the same amount fetches in the Uniswap pools (quotes only), to compare.
+  let poolOut = null;
+  try {
+    const plan = await bestRoute(pr, desc, token, quote, amount, routes);
+    if (plan) poolOut = plan.final ?? null;
+    if (poolOut === null && desc.dex === "v4") poolOut = await quoteV4(pr, desc.key, token === desc.key.currency0.toLowerCase(), amount);
+  } catch { /* Kyber alone */ }
+  if (via === "auto" && poolOut && k.out * 10000n < poolOut * 10025n) {
+    progress(poolOut >= k.out ? `pool Uniswap ≈ ${human(poolOut, quote)} ≥ KyberSwap ≈ ${human(k.out, quote)}: lewat pool`
+      : `KyberSwap ≈ ${human(k.out, quote)} cuma < 0,25% di atas pool Uniswap ≈ ${human(poolOut, quote)}: lewat pool (nggak perlu approve baru)`);
+    return pools();
+  }
+  // Sanity against the market: the worst fill Kyber allows vs the position pool's own price.
+  const s0 = await slot0(pr, desc.dex === "v4" ? desc.pool : desc.key.pool, desc.dex);
+  const market = minOutFor(amount, token === desc.key.currency0.toLowerCase(), s0.sqrtPriceX96, 0, 0).expected;
+  const worst = Number(k.out) * (1 - slippagePct / 100);
+  const below = market > 0 ? (1 - worst / market) * 100 : 0;
+  progress(`KyberSwap ≈ ${human(k.out, quote)} (min ${human(BigInt(Math.floor(worst)), quote)}, slippage ${slippagePct}%)`
+    + `${poolOut ? ` vs pool ≈ ${human(poolOut, quote)}` : ""} · ${below > 0 ? below.toFixed(1) + "% di bawah" : "di atas"} harga pool${k.dexes.length ? " · " + k.dexes.slice(0, 3).join(", ") : ""}`);
+  if (below > maxBelowPct) {
+    const msg = `KyberSwap cuma bayar ${below.toFixed(1)}% di bawah harga pool (batas ${maxBelowPct}%)`;
+    if (via === "kyber") throw new Error(msg + ": nggak dijual");
+    progress(msg + ", coba lewat pool");
+    return pools();
+  }
+  const r = await kyberSell({ signer, owner, token, quote, amount, k, slippagePct, dry });
+  return { ...r, quote, route: `KyberSwap (${k.dexes.join(", ") || "aggregator"})` };
 }
 
 // Liquid HYPE / USDC pools (v4) for the second hop. Checked on chain Dec 2026 (TVL ≈ $886k, $155k, $120k).
@@ -180,12 +290,12 @@ export async function bestRoute(pr, mainDesc, token, quote, amount, routes = [])
   }
   if (!best) return null;
   // Stay in the position's pool unless another route pays at least 0.5% more.
-  if (best.main || (mainOut && best.final * 1000n <= mainOut * 1005n)) return { same: true };
+  if (best.main || (mainOut && best.final * 1000n <= mainOut * 1005n)) return { same: true, final: mainOut ?? best.final };
   const f = Number(best.desc.key.fee);
   const fee = f & 0x800000 ? "fee dinamis" : `fee ${f / 1e4}%`;
   const via = best.hop ? `pool ${quoteSymbol(best.other)} (${fee}) → ${quoteSymbol(quote)}` : `pool ${quoteSymbol(quote)} lain (${fee})`;
   const gain = mainOut ? ` vs ${fmt(mainOut, quote)} di pool posisi` : " · pool posisi nggak bisa jual";
-  return { same: false, desc: best.desc, hop: best.hop, midToken: best.other, midOut: best.out, via,
+  return { same: false, desc: best.desc, hop: best.hop, midToken: best.other, midOut: best.out, final: best.final, mainOut, via,
     text: `rute terbaik: lewat ${via} ≈ ${fmt(best.final, quote)}${gain}` };
 }
 const fmt = (raw, token) => `${(Number(raw) / 10 ** (token === USDC ? 6 : 18)).toPrecision(5)} ${quoteSymbol(token)}`;
@@ -207,7 +317,14 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
       if (BigInt(amount) > bal) amount = bal;
     }
     const routes = String(a.routes || "").split(",").filter(Boolean);
-    const r = await sellToken({ signer, owner, pool: String(a.pool), amount, maxLossPct: Number(a.maxloss || 5), dry, routes });
+    if (/^\d+(\.\d+)?%$/.test(String(amount))) {   // part of the balance
+      const pr = signer ? signer.provider : tradeProvider();
+      const d = await describePool(pr, String(a.pool)), q = quoteSide(d.key);
+      const bal = await balanceOf(pr, q === 0 ? d.key.currency1 : d.key.currency0, owner);
+      amount = bal * BigInt(Math.round(parseFloat(amount) * 100)) / 10000n;
+    }
+    const r = await sellToken({ signer, owner, pool: String(a.pool), amount, maxLossPct: Number(a.maxloss || 5), dry, routes,
+      slippagePct: Number(a.slippage || 1), via: String(a.via || "auto"), maxBelowPct: Number(a.maxbelow || 15) });
     done({ ok: true, dryRun: dry, ...r });
   } catch (e) { fail(e); }
 }
