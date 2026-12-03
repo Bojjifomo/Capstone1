@@ -74,6 +74,10 @@
   },
   "trade": {
     "maxLossPct": 5,
+    "slippagePct": 1,
+    "swapVia": "auto",
+    "maxBelowMarketPct": 15,
+    "_swap": "Jual token: KyberSwap (aggregator) dibandingin sama pool Uniswap, yang lebih gede dipakai. slippagePct = toleransi dari quote (kayak di Kyber / Uniswap). maxBelowMarketPct = tolak quote yang segini di bawah harga pool (rute rusak / rug). maxLossPct = batas buat jual langsung lewat pool",
     "gasReserveHype": 0.01
   },
   "filterPreset": "elysium",

@@ -18,6 +18,19 @@ port sendiri, env sendiri.
 | **Index health** | Chip ⛓ nulis jumlah pool v4/v3, jam histori, lag block, dan error kalau ada. Baris di bawah tabel: RPC publik vs Alchemy hari ini. |
 | **Data tambahan** | Umur pool, TVL + mcap dari DexScreener (chain `elysium`, udah dicek), APR dari fee 1 jam, jumlah trader 1 jam, nama hook v4 (sekali, disimpan di disk). Portfolio: nilai dalam $ dan HYPE, fee yang udah di-claim (log Collect v3) masuk PnL. |
 
+## 🔁 Swap (kayak KyberSwap / Uniswap, slippage bisa diatur)
+
+Semua penjualan token (close+swap, re-entry, jual sisa, Cleanup, dan tombol **🔁 Swap**) sekarang jalan kayak swap di KyberSwap atau Uniswap:
+
+1. Minta quote ke **KyberSwap** (aggregator, tanpa API key, chain `elysium`). Dia nyari rute terbaik di semua DEX Elysium: Uniswap v4/v3, Ramses, dll.
+2. Bandingin sama rute pool Uniswap terminal sendiri (bagian di bawah). Yang hasilnya lebih gede yang dipakai. Kyber cuma kepilih kalau menang lebih dari 0,25%, soalnya butuh approve sekali ke router Kyber.
+3. Transaksi dikirim dengan **minimal diterima = quote − slippage**. Kalau harga gerak lebih dari itu, transaksinya revert dan nggak ada yang hilang kecuali gas.
+4. Pengaman: quote yang lebih dari **15%** di bawah harga pool ditolak, buat jaga-jaga kalau rutenya rusak atau token-nya rug. Kalau ditolak, terminal coba lewat pool Uniswap.
+
+**Tombol 🔁 Swap** ada di bar Portfolio (di HP: di atas daftar posisi). Pilih token di wallet, berapa (25 / 50 / 75 / MAX), slippage (0,5 / 1 / 3 / 5 / 10 % atau isi sendiri). Quote Kyber langsung muncul: dapet berapa, minimal diterima, berapa persen di bawah harga pool, rutenya lewat DEX apa. Hasilnya muncul di popup 📡.
+
+⚙ → **Swap**: slippage default (1%), jual lewat `auto` / `kyber` / `pool`, batas tolak di bawah harga pool (15%), dan max loss buat jual langsung lewat pool (5%, di luar fee pool).
+
 ## Jual token abis close: rute terbaik
 
 Close+swap, re-entry, dan "jual sisa" dulu cuma jual di pool posisi itu sendiri. Masalahnya, pas lu close, likuiditas beli yang tadinya dari ladder lu ikut ketarik, jadi pool itu sering langsung tipis. Akibatnya semua ukuran jatuh lebih dari batas max loss dan token nyangkut di wallet.

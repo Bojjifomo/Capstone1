@@ -95,7 +95,7 @@ try {
     // A sale that fails (pool too thin, price moved) does not stop the re-open, as in RH / DLMM:
     // the token stays in the wallet as a leftover the server retries and Cleanup can sell.
     try {
-      const s = await sellToken({ signer, owner, pool: String(a.pool), amount: tokOut, maxLossPct: Number(a.maxloss || 5),
+      const s = await sellToken({ signer, owner, pool: String(a.pool), amount: tokOut, maxLossPct: Number(a.maxloss || 5), slippagePct: Number(a.slippage || 1), via: String(a.via || "auto"), maxBelowPct: Number(a.maxbelow || 15),
         routes: String(a.routes || "").split(",").filter(Boolean) });
       out.steps.push({ step: "swap", hash: s.hash, received: s.received, sold: s.sold, left: s.left, note: s.note });
       quoteBack += s.received || 0n;

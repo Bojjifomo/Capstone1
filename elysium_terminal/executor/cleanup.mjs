@@ -20,7 +20,7 @@ try {
       const bal = await balanceOf(signer ? signer.provider : tradeProvider(), tok, owner);
       if (bal === 0n) { res.push({ token: tok, symbol: t.symbol, status: "empty" }); continue; }
       progress(`jual ${t.symbol || tok.slice(0, 8)}`);
-      const s = await sellToken({ signer, owner, pool: String(t.pool), amount: bal, maxLossPct: Number(a.maxloss || 5), dry });
+      const s = await sellToken({ signer, owner, pool: String(t.pool), amount: bal, maxLossPct: Number(a.maxloss || 5), slippagePct: Number(a.slippage || 1), via: String(a.via || "auto"), maxBelowPct: Number(a.maxbelow || 15), dry });
       res.push({ token: tok, symbol: t.symbol, status: dry ? "would sell" : "sold", hash: s.hash, received: s.received, note: s.note });
     } catch (e) { res.push({ token: tok, symbol: t.symbol, status: "failed: " + String(e.message || e).slice(0, 160) }); }
   }
