@@ -256,6 +256,48 @@ class Runner(unittest.TestCase):
         self.assertIsNone(self.store.set_rule("v4-7", {}, row(), 2))
         self.assertEqual(self.store.view()["rules"], {})
 
+    def test_trailing_stop_tracks_peak_and_exits_on_pullback(self):
+        r0 = row(id="v4-7", pnlPct=3.0)
+        self.store.set_rule("v4-7", {"trailStart": 5, "trailDrop": 2}, r0, 1)
+        # below activation threshold (+3% < +5%): does not exit
+        self.run_once([r0], {"ok": True}, now=100)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.store.view()["rules"]["v4-7"]["peakPnlPct"], 3.0)
+        # climbs to +10%: armed, stop moves to +8%
+        self.run_once([row(id="v4-7", pnlPct=10.0)], {"ok": True}, now=200)
+        self.assertEqual(self.calls, [])
+        rule = self.store.view()["rules"]["v4-7"]
+        self.assertEqual((rule["peakPnlPct"], rule["trailStopPct"]), (10.0, 8.0))
+        # dips to +8.5%: still above +8%, holds
+        self.run_once([row(id="v4-7", pnlPct=8.5)], {"ok": True}, now=300)
+        self.assertEqual(self.calls, [])
+        # drops to +7.8% <= +8%: triggers exit
+        self.run_once([row(id="v4-7", pnlPct=7.8)], {"ok": True}, now=400)
+        self.assertEqual(self.calls, [("exit", "v4-7")])
+        self.assertEqual(self.store.view()["rules"]["v4-7"]["status"], "done")
+
+    def test_breakeven_stop_exits_at_zero_after_reaching_target(self):
+        r0 = row(id="v4-7", pnlPct=6.0)
+        self.store.set_rule("v4-7", {"beAt": 5}, r0, 1)
+        self.run_once([r0], {"ok": True}, now=100)
+        self.assertEqual(self.calls, [])
+        # drops back to +0.5%: still positive, holds
+        self.run_once([row(id="v4-7", pnlPct=0.5)], {"ok": True}, now=200)
+        self.assertEqual(self.calls, [])
+        # hits 0.0%: breakeven stop fires
+        self.run_once([row(id="v4-7", pnlPct=0.0)], {"ok": True}, now=300)
+        self.assertEqual(self.calls, [("exit", "v4-7")])
+
+    def test_move_resets_peak_pnl(self):
+        r = row(id="v4-7", state="above", pnlPct=12.0)
+        self.store.set_rule("v4-7", {"above": "reentry", "trailStart": 5, "trailDrop": 2}, r, 1)
+        self.store.patch("v4-7", {"peakPnlPct": 12.0, "trailStopPct": 10.0})
+        self.store.move("v4-7", "v4-8", {"lastFire": 100})
+        moved = self.store.view()["rules"]["v4-8"]
+        self.assertNotIn("peakPnlPct", moved)
+        self.assertNotIn("trailStopPct", moved)
+        self.assertEqual((moved["trailStart"], moved["trailDrop"]), (5.0, 2.0))
+
 
 if __name__ == "__main__":
     unittest.main()

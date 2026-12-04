@@ -54,6 +54,9 @@ body.hide-tvl .col-tvl, body.hide-fees .col-fees, body.hide-fee1h .col-fee1h, bo
 .cols summary { cursor: pointer; list-style: none; border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; }
 .cols summary::-webkit-details-marker { display: none; }
 .cols label { display: flex; gap: 6px; align-items: center; padding: 3px 0; }
+body.tight main { grid-template-columns: 1fr; }
+body.tight .right { display: none; }
+.tightwrap { padding: 10px 12px 24px; display: flex; flex-direction: column; gap: 10px; }
 .tgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 8px; }
 .tcard, .tbox { border: 1px solid var(--line); border-radius: 12px; background: var(--row); padding: 10px 12px; }
 .tcard.listed { border-color: var(--accent); }
@@ -342,7 +345,7 @@ tr.busy td { opacity: .75; }
 #positions td:nth-child(3) .sub, #positions td:nth-child(4), #positions td:nth-child(2) .sub { white-space: normal; }
 #positions td:nth-child(4) { max-width: 210px; }
 #positions td:last-child { min-width: 290px; max-width: 350px; }
-.aform input, .aform select { background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
+.tightwrap input, .tightwrap select, .aform input, .aform select { background: #0b0e12; border: 1px solid var(--line); border-radius: 6px; padding: 4px 6px; }
 .tgrid .empty { grid-column: 1 / -1; }
 .tcard .st { font-size: 10.5px; border: 1px solid #2c3746; border-radius: 4px; padding: 0 5px; color: var(--muted); font-weight: 500; }
 .tcard .st.ok { color: var(--green); border-color: var(--green); }

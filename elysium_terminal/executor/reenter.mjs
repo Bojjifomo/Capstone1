@@ -8,7 +8,7 @@
 //   Before anything is sent the positions are read on chain again: not fully crossed = notReady.
 // Dry run stops after the close simulation: the sale depends on what the close returns.
 import { args, done, fail, progress, tradeProvider, loadSigner, quoteSide, slot0, planLadder, planSame, openCalldataV4, openCalldataV3,
-  approvalTxs, erc20Approval, sendTx, deadline, mintedIds, decimalsOf, ZERO, WHYPE, GAS_RESERVE, balanceOf } from "./lib.mjs";
+  approvalTxs, erc20Approval, sendTx, deadline, mintedIds, decimalsOf, ZERO, USDC, WHYPE, GAS_RESERVE, balanceOf } from "./lib.mjs";
 import { describePool, positionInfo } from "./lib.mjs";
 import { closePositions } from "./close.mjs";
 import { sellToken } from "./swap.mjs";
@@ -91,14 +91,15 @@ try {
   if (flipTo) {
     out.steps.push({ step: "swap", skipped: "flip: token nggak dijual" });
   } else if (tokOut > 0n) {
-    progress("jual token yang keluar ke quote");
+    const toUsdc = !a.reopen && String(a.to || "usdc").toLowerCase() !== "quote";
+    progress(toUsdc ? "jual token langsung ke USDC (KyberSwap / rute terbaik)" : "jual token yang keluar ke quote");
     // A sale that fails (pool too thin, price moved) does not stop the re-open, as in RH / DLMM:
     // the token stays in the wallet as a leftover the server retries and Cleanup can sell.
     try {
-      const s = await sellToken({ signer, owner, pool: String(a.pool), amount: tokOut, maxLossPct: Number(a.maxloss || 5), slippagePct: Number(a.slippage || 1), via: String(a.via || "auto"), maxBelowPct: Number(a.maxbelow || 15),
+      const s = await sellToken({ signer, owner, pool: String(a.pool), targetOut: toUsdc ? USDC : null, amount: tokOut, maxLossPct: Number(a.maxloss || 5), slippagePct: Number(a.slippage || 1), via: String(a.via || "auto"), maxBelowPct: Number(a.maxbelow || 15),
         routes: String(a.routes || "").split(",").filter(Boolean) });
-      out.steps.push({ step: "swap", hash: s.hash, received: s.received, sold: s.sold, left: s.left, note: s.note });
-      quoteBack += s.received || 0n;
+      out.steps.push({ step: "swap", hash: s.hash, received: s.received, sold: s.sold, left: s.left, note: s.note, route: s.route });
+      if (!toUsdc || quote === USDC) quoteBack += s.received || 0n;
       if (s.left > 0n) out.leftover = { token, pool: String(a.pool).toLowerCase(), amount: s.left };
     } catch (e) {
       const msg = String(e.shortMessage || e.message).slice(0, 200);

@@ -111,17 +111,23 @@ def clean_rule(body: dict) -> dict:
     """The user-set part of a rule. Anything out of bounds turns that part off."""
     sl = _pct(body.get("sl"), -99.0, 99.0)
     side = lambda v: _ALIAS.get(v, v) if _ALIAS.get(v, v) in ACTIONS else "hold"
+    trail_drop = _pct(body.get("trailDrop"), 0.1, 99.0)
+    trail_start = _pct(body.get("trailStart"), 0.1, 1000.0) if trail_drop else None
     return {
         "tp": _pct(body.get("tp"), 0.1, 1000.0),
         "sl": -abs(sl) if sl else None,
+        "trailStart": trail_start,
+        "trailDrop": trail_drop,
+        "beAt": _pct(body.get("beAt"), 0.1, 1000.0),
         "above": side(body.get("above")), "below": side(body.get("below")),
         "flip": body.get("flip") if body.get("flip") in FLIP_MODES else "off",
     }
 
 
 def is_empty(rule: dict) -> bool:
-    return (not rule.get("tp") and not rule.get("sl") and rule.get("above", "hold") == "hold"
-            and rule.get("below", "hold") == "hold" and rule.get("flip", "off") == "off")
+    return (not rule.get("tp") and not rule.get("sl") and not rule.get("trailDrop") and not rule.get("beAt")
+            and rule.get("above", "hold") == "hold" and rule.get("below", "hold") == "hold"
+            and rule.get("flip", "off") == "off")
 
 
 def _day(now: float) -> str:
@@ -154,10 +160,31 @@ def decide(rule: dict, row: dict, g: dict, now: float) -> dict:
     if g.get("paused"):
         return out("none", "auto dijeda")
     pnl = row.get("pnlPct")
+    if pnl is not None:
+        prev_peak = rule.get("peakPnlPct")
+        peak = pnl if prev_peak is None else max(float(prev_peak), pnl)
+        patch["peakPnlPct"] = round(peak, 2)
+    else:
+        peak = rule.get("peakPnlPct")
     if rule.get("tp") and pnl is not None and pnl >= rule["tp"]:
         return out("exit", f"take profit: PnL {pnl:+.2f}% ≥ +{rule['tp']:g}%", trigger="tp")
     if rule.get("sl") and pnl is not None and pnl <= rule["sl"]:
         return out("exit", f"stop loss: PnL {pnl:+.2f}% ≤ {rule['sl']:g}%", trigger="sl")
+    trail_drop = rule.get("trailDrop")
+    if trail_drop and pnl is not None and peak is not None:
+        trail_start = float(rule.get("trailStart") or 0.0)
+        if peak >= trail_start:
+            stop_at = peak - trail_drop
+            patch["trailStopPct"] = round(stop_at, 2)
+            if pnl <= stop_at:
+                return out("exit", f"trailing stop: PnL {pnl:+.2f}% ≤ {stop_at:+.2f}% (peak {peak:+.2f}% − {trail_drop:g}%)", trigger="trail")
+        else:
+            patch["trailStopPct"] = None
+    else:
+        patch["trailStopPct"] = None
+    be_at = rule.get("beAt")
+    if be_at and pnl is not None and peak is not None and peak >= be_at and pnl <= 0.0:
+        return out("exit", f"breakeven stop: PnL {pnl:+.2f}% ≤ 0% (pernah {peak:+.2f}% ≥ +{be_at:g}%)", trigger="be")
     side = row.get("state")
     flip = rule.get("flip") or "off"
     ask = row.get("kind") == "ask"
@@ -290,7 +317,7 @@ class Store:
                 self._write(d)
                 return None
             prev = d["rules"].get(gid) or {}
-            keep = {k: prev[k] for k in ("lastFire", "day", "dayCount", "count") if k in prev}
+            keep = {k: prev[k] for k in ("lastFire", "day", "dayCount", "count", "peakPnlPct") if k in prev}
             d["rules"][gid] = {**keep, **rule, "pool": (row or {}).get("pool") or prev.get("pool"),
                                "symbol": (row or {}).get("symbol") or prev.get("symbol"),
                                "armedAt": now, "status": "armed", "msg": "", "fails": 0}
@@ -320,7 +347,7 @@ class Store:
             rule.update({k: v for k, v in patch.items() if v is not None})
             for k in [k for k, v in patch.items() if v is None]:
                 rule.pop(k, None)
-            for k in ("outSince", "outSide", "askOutSince", "staleNotified"):
+            for k in ("outSince", "outSide", "askOutSince", "staleNotified", "peakPnlPct", "trailStopPct"):
                 rule.pop(k, None)
             d["rules"][new] = rule
             self._write(d)

@@ -364,6 +364,7 @@ function renderDetail(r, keepChart) {
       <button data-zap="${size / 2}">⚡ ${mU(size / 2)} · ${ladderLabel()}</button>
       <button data-zap="${size}">⚡ ${mU(size)} · ${ladderLabel()}</button>
       <button class="edit" data-zap="ask">✏️ custom</button>
+      ${(r.hooks && r.hooks !== "0x0000000000000000000000000000000000000000") || r.dynamicFee ? "" : `<button class="edit" data-tightopen="${r.pool}" title="Range sempit dua sisi di sekitar harga sekarang: sebagian quote ditukar ke token saat buka">🎯 tight</button>`}
     </div>
     <div class="note">Zap = ladder ${esc(r.quoteSymbol)}-only (slice sama lebar, isi 1:2:…:n, paling dalam paling gede). v4 lewat PositionManager, v3 lewat NFT multicall. Key cuma di executor.
       Disimulasikan dulu sebelum dikirim. Ubah bentuk default di ⚙. Gate & flag ini nilai awal, bukan hasil backtest: atur sesuai pengalaman lu.</div>
@@ -603,7 +604,7 @@ const rowOf = id => state.pf && state.pf.rows && state.pf.rows.find(x => x.id ==
 const posName = p => `${p.symbol}${p.ofPool > 1 ? " #" + p.nth : ""}`;
 const idsOf = p => p.positions.map(x => x.tokenId);
 const autoOf = id => (state.pf && state.pf.auto && state.pf.auto.rules && state.pf.auto.rules[id]) || null;
-const autoGlobal = () => (state.pf && state.pf.auto && state.pf.auto.global) || (state.autoView && state.autoView.global) || {};
+const autoGlobal = () => (state.pf && state.pf.auto && state.pf.auto.global) || (state.autoView && state.autoView.global) || (state.tight && state.tight.auto && state.tight.auto.global) || {};
 
 async function act(p, url, body, confirmMsg, okText) {
   if (!guard() || state.busy[p.id]) return;
@@ -692,6 +693,10 @@ function autoCell(p) {
   const tp = live ? a.tp || 0 : 0, choices = (state.pf.tpChoices || [3, 5, 10, 20]).slice();
   if (tp && !choices.includes(tp)) choices.push(tp);
   const tpOpts = [0, ...choices.sort((x, y) => x - y)].map(v => `<option value="${v}" ${v === tp ? "selected" : ""}>${v ? "TP +" + v + "%" : "auto TP: off"}</option>`).join("");
+  const trailPresets = [["", "trailing: off"], ["3:1.5", "trail +3% / −1.5%"], ["5:2", "trail +5% / −2%"], ["10:3", "trail +10% / −3%"], ["15:5", "trail +15% / −5%"]];
+  const curTrail = live && a.trailDrop ? `${a.trailStart || 0}:${a.trailDrop}` : "";
+  if (curTrail && !trailPresets.some(([v]) => v === curTrail)) trailPresets.push([curTrail, `trail ${a.trailStart ? "+" + a.trailStart + "% / " : ""}−${a.trailDrop}%`]);
+  const trailOpts = trailPresets.map(([v, t]) => `<option value="${v}" ${v === curTrail ? "selected" : ""}>${t}</option>`).join("");
   const above = live ? (a.above === "rebalance" ? "reentry" : a.above || "hold") : "hold";
   const reOpts = [["hold", "re-entry: off"], ["reentry", `re-entry ≥ +${g.reentryAbovePct ?? 5}% di atas range`]]
     .concat(above === "close" ? [["close", "naik lewat range: close + swap"]] : [])
@@ -703,18 +708,20 @@ function autoCell(p) {
   let st = "";
   if (a.status) {
     const m = esc(a.msg || "");
-    if (a.status === "armed") st = g.paused ? `<span class="tp warn">⏸ auto dijeda (semua)</span>` : `<span class="tp on">🎯 nyala${a.tp && p.pnlPct != null ? ` · TP kurang ${(a.tp - p.pnlPct).toFixed(2)}%` : ""}${m ? " · " + m : ""}</span>`;
+    const tinfo = a.trailDrop && a.peakPnlPct != null ? (a.trailStopPct != null ? ` · peak ${a.peakPnlPct >= 0 ? "+" : ""}${a.peakPnlPct}% / stop ${a.trailStopPct >= 0 ? "+" : ""}${a.trailStopPct}%` : ` · peak ${a.peakPnlPct >= 0 ? "+" : ""}${a.peakPnlPct}% (aktif +${a.trailStart || 0}%)`) : "";
+    if (a.status === "armed") st = g.paused ? `<span class="tp warn">⏸ auto dijeda (semua)</span>` : `<span class="tp on">🎯 nyala${a.tp && p.pnlPct != null ? ` · TP kurang ${(a.tp - p.pnlPct).toFixed(2)}%` : ""}${tinfo}${m ? " · " + m : ""}</span>`;
     else if (a.status === "running") st = `<span class="tp warn">⏳ lagi jalan: ${m}</span>`;
     else if (a.status === "done") st = `<span class="tp pos">✓ ${m}</span>`;
     else if (a.status === "failed") st = `<span class="tp neg">✗ ${m}</span> <button class="btn mini" data-act="resume" data-id="${p.id}">coba lagi</button>`;
     else if (a.status === "attention") st = `<span class="tp neg">⚠ ${m}</span> <button class="btn mini" data-act="resume" data-id="${p.id}">sudah dicek, lanjutkan</button>`;
   }
-  const extra = a.sl || (a.below && a.below !== "hold") ? `<span class="achip">${[a.sl && `SL ${a.sl}%`, a.below && a.below !== "hold" && `↓ ${ACT_WORD[a.below]}`].filter(Boolean).join(" · ")}</span>` : "";
+  const extra = a.sl || a.beAt || (a.below && a.below !== "hold") ? `<span class="achip">${[a.sl && `SL ${a.sl}%`, a.beAt && `BE +${a.beAt}%`, a.below && a.below !== "hold" && `↓ ${ACT_WORD[a.below]}`].filter(Boolean).join(" · ")}</span>` : "";
   return `<div class="tpbox autosels">
-      <select class="tpsel" data-autosel="tp" data-id="${p.id}" title="Auto TP: close semua NFT posisi ini + jual token ke ${esc(p.quoteSymbol)} saat PnL ≥ target. Dicek server tiap ${state.pf.autoCheckSec || 60} detik selama Elysium Terminal jalan.">${tpOpts}</select>
+      <select class="tpsel" data-autosel="tp" data-id="${p.id}" title="Auto TP: close semua NFT posisi ini + jual token ke USDC saat PnL ≥ target. Dicek server tiap ${state.pf.autoCheckSec || 60} detik selama Elysium Terminal jalan.">${tpOpts}</select>
+      <select class="tpsel" data-autosel="trail" data-id="${p.id}" title="Trailing stop: begitu PnL nyentuh target aktif, server lacak puncak PnL dan auto close+swap ke USDC kalau turun sekian % dari puncak.">${trailOpts}</select>
       <select class="tpsel" data-autosel="above" data-id="${p.id}" ${ask ? "disabled" : ""} title="${ask ? "Posisi ask: kalau harga naik nembus, flip yang balikin jadi bid" : `Auto re-entry: harga naik keluar range (semua jadi ${esc(p.quoteSymbol)}) dan bertahan ≥ +${g.reentryAbovePct ?? 5}% di atas batas atas, server close + buka bentuk yang sama lagi di harga sekarang${g.respectEntryCheck === false ? "" : ", nunggu entry check pool lolos (harga 1 jam ≤ +5%)"}.`}">${reOpts}</select>
       <select class="tpsel" data-autosel="flip" data-id="${p.id}" ${dis} title="Bid-ask flip: posisi yang ketembus ke bawah (jadi token) nggak dijual, dibuka lagi bentuk sama di ATAS harga; ask yang ketembus ke atas balik jadi ${esc(p.quoteSymbol)} di BAWAH harga.">${flipOpts}</select>
-      <button class="linkbtn" data-act="auto" data-id="${p.id}" title="Stop loss, aksi kalau harga turun (tanpa flip), dan detail rule">⋯ lainnya</button>${extra}
+      <button class="linkbtn" data-act="auto" data-id="${p.id}" title="Stop loss, custom trailing stop, breakeven stop, aksi turun, dan detail rule">⋯ lainnya</button>${extra}
     </div>${st ? `<div class="tpbox">${st}</div>` : ""}`;
 }
 async function setAutoSel(sel) {
@@ -726,7 +733,15 @@ async function setAutoSel(sel) {
   let ask = "";
   if (kind === "tp") {
     body.tp = +v || "";
-    ask = +v ? `Nyalain AUTO TP ${posName(p)} di PnL +${v}%?\n\nKalau PnL posisi ini sampai +${v}%, server close semua NFT-nya + jual token ke ${p.quoteSymbol} pakai key di .env, tanpa nanya lagi.` : "";
+    ask = +v ? `Nyalain AUTO TP ${posName(p)} di PnL +${v}%?\n\nKalau PnL posisi ini sampai +${v}%, server close semua NFT-nya + jual token ke USDC pakai key di .env, tanpa nanya lagi.` : "";
+  } else if (kind === "trail") {
+    if (!v) {
+      body.trailStart = ""; body.trailDrop = "";
+    } else {
+      const [ts, td] = v.split(":").map(Number);
+      body.trailStart = ts || ""; body.trailDrop = td || "";
+      ask = `Nyalain TRAILING STOP ${posName(p)} (aktif ≥ +${ts || 0}%, turun ${td}% dari puncak)?\n\nKalau PnL sempat naik ≥ +${ts || 0}% lalu turun ${td}% dari puncaknya, server close semua NFT + jual token langsung ke USDC pakai key di .env.`;
+    }
   } else if (kind === "above") {
     body.above = v;
     ask = v === "reentry" ? `Nyalain AUTO RE-ENTRY ${posName(p)}?\n\nKalau harga naik keluar range (semua jadi ${p.quoteSymbol}) dan bertahan ≥ +${g.reentryAbovePct ?? 5}% di atas batas atas range selama ${g.holdSec}s, server close lalu buka bentuk yang sama lagi di harga sekarang (${p.quoteSymbol} saja), tanpa nanya.\n${g.respectEntryCheck === false ? "" : "Dia nunggu entry check pool lolos dulu (harga 1 jam ≤ +5%).\n"}Tetap nyala sesudahnya (jeda ${g.cooldownSec}s, maks ${g.maxPerDay}x/hari).` : "";
@@ -739,7 +754,11 @@ async function setAutoSel(sel) {
     const r = await trade.call("/api/auto/rule", body);
     if (!r.ok) throw new Error(r.error);
     state.pf.auto = r.auto;
-    toast(`${posName(p)}: ${kind === "tp" ? (+v ? "TP +" + v + "%" : "TP mati") : kind === "above" ? (v === "reentry" ? "♻️ re-entry nyala" : v === "close" ? "close kalau naik" : "re-entry mati") : (v === "off" ? "flip mati" : "🔁 flip " + v)}`);
+    const msg = kind === "tp" ? (+v ? "TP +" + v + "%" : "TP mati")
+      : kind === "trail" ? (v ? `📈 trailing ${v.replace(":", "% / −")}%` : "trailing mati")
+      : kind === "above" ? (v === "reentry" ? "♻️ re-entry nyala" : v === "close" ? "close kalau naik" : "re-entry mati")
+      : (v === "off" ? "flip mati" : "🔁 flip " + v);
+    toast(`${posName(p)}: ${msg}`);
   } catch (e) { alert("Gagal: " + e.message); }
   renderPortfolio();
 }
@@ -753,15 +772,16 @@ async function openAutoSettings() {
   const names = {};
   for (const r of (state.pf && state.pf.rows) || []) names[r.id] = posName(r);
   const list = Object.entries(rules).map(([id, r]) => {
-    const what = [r.tp && `TP +${r.tp}%`, r.sl && `SL ${r.sl}%`, r.above && r.above !== "hold" && `↑ ${ACT_WORD[r.above]}`,
+    const what = [r.tp && `TP +${r.tp}%`, r.sl && `SL ${r.sl}%`, r.trailDrop && `📈 trail ${r.trailStart ? "+" + r.trailStart + "%/" : ""}−${r.trailDrop}%`,
+      r.beAt && `🛡 BE +${r.beAt}%`, r.above && r.above !== "hold" && `↑ ${ACT_WORD[r.above]}`,
       r.below && r.below !== "hold" && `↓ ${ACT_WORD[r.below]}`, r.flip && r.flip !== "off" && `🔁 flip ${r.flip}`].filter(Boolean).join(" · ");
     return `<div class="arow"><b>${esc(names[id] || r.symbol || id)}</b> <span class="muted">${esc(id)}</span> · ${esc(what)} · <span class="${r.status === "armed" ? "pos" : r.status === "done" ? "muted" : "warn"}">${esc(r.status)}</span>${r.msg ? ` <span class="muted">${esc(r.msg)}</span>` : ""}</div>`;
-  }).join("") || `<div class="muted">Belum ada rule. Pasang dari dropdown TP / re-entry / flip di baris posisi.</div>`;
+  }).join("") || `<div class="muted">Belum ada rule. Pasang dari dropdown TP / trailing / re-entry / flip di baris posisi.</div>`;
   const when = t => t ? new Date(t * 1000).toLocaleTimeString() : "";
   const log = (d.log || []).slice().reverse().map(x => `<div class="muted">${when(x.ts)} · ${esc(x.symbol || x.id || "")} · ${esc(x.kind || "")} ${esc(x.action || "")} ${esc(x.reason || x.error || "")}</div>`).join("") || `<div class="muted">log kosong</div>`;
   $("#modalCard").classList.add("wide");
   $("#modalCard").innerHTML = `<h3>⚙ Auto ${g.paused ? "· ⏸ DIJEDA" : ""} <span class="muted">${d.practice ? "PRACTICE: cuma simulasi" : "LIVE"} · dicek tiap ${d.autoCheckSec || 60} dtk di server Mac</span></h3>
-    <p class="muted">Batas ini dipakai semua posisi. TP dan SL langsung jalan; re-entry dan flip nunggu harga bertahan di luar range dulu.</p>
+    <p class="muted">Batas ini dipakai semua posisi. TP, SL, trailing stop, dan breakeven langsung jalan; re-entry dan flip nunggu harga bertahan di luar range dulu.</p>
     <div class="aform agrid">
       <label>re-entry kalau harga di atas range ≥ <span><input id="gRe" value="${g.reentryAbovePct ?? 5}" inputmode="decimal"> %</span></label>
       <label>re-entry nunggu entry check lolos <span><input type="checkbox" id="gEntry" ${g.respectEntryCheck === false ? "" : "checked"}></span></label>
@@ -788,7 +808,7 @@ function openAuto(p) {
   const a = autoOf(p.id) || {}, g = autoGlobal();
   const norm = v => v === "rebalance" ? "reentry" : (v || "hold");
   const sel = (id, cur) => `<select id="${id}">${["hold", "reentry", "close"].map(v =>
-    `<option value="${v}" ${v === norm(cur) ? "selected" : ""}>${v === "hold" ? "diam (nggak ngapa-ngapain)" : v === "reentry" ? "re-entry: tutup + buka lagi range yang sama di harga itu" : "close + swap ke " + esc(p.quoteSymbol)}</option>`).join("")}</select>`;
+    `<option value="${v}" ${v === norm(cur) ? "selected" : ""}>${v === "hold" ? "diam (nggak ngapa-ngapain)" : v === "reentry" ? "re-entry: tutup + buka lagi range yang sama di harga itu" : "close + swap ke USDC"}</option>`).join("")}</select>`;
   $("#modalCard").classList.remove("wide");
   $("#modalCard").innerHTML = `
     <h3>⚙ Auto · ${esc(posName(p))} ${qchip(p)} <span class="muted">#${p.positions[0].tokenId}${p.posCount > 1 ? " +" + (p.posCount - 1) : ""}</span></h3>
@@ -796,13 +816,17 @@ function openAuto(p) {
     <div class="aform">
       <label>Take profit, PnL ≥ <span><input id="aTp" value="${a.tp || ""}" placeholder="off" inputmode="decimal"> %</span></label>
       <label>Stop loss, PnL ≤ −<span><input id="aSl" value="${a.sl ? Math.abs(a.sl) : ""}" placeholder="off" inputmode="decimal"> %</span></label>
+      <label>📈 Trailing stop — aktif saat PnL ≥ <small>kosong = langsung aktif dari 0%</small><span><input id="aTrStart" value="${a.trailStart || ""}" placeholder="0" inputmode="decimal"> %</span></label>
+      <label>📈 Trailing stop — exit kalau turun dari puncak <span><input id="aTrDrop" value="${a.trailDrop || ""}" placeholder="off" inputmode="decimal"> %</span></label>
+      <label>🛡 Breakeven stop — kunci di 0% setelah PnL ≥ <span><input id="aBe" value="${a.beAt || ""}" placeholder="off" inputmode="decimal"> %</span></label>
       <label>Harga NAIK lewat atas range <small>posisi jadi 100% ${esc(p.quoteSymbol)}, fee berhenti</small>${sel("aAbove", a.above)}</label>
       <label>Harga TURUN lewat bawah range <small>posisi jadi 100% ${esc(p.symbol)}</small>${sel("aBelow", a.below)}</label>
       <label>🔁 Flip bid-ask <small>nyala = yang ketembus ke bawah nggak dijual, tapi dibuka lagi di ATAS harga (menggantikan aksi "turun" di atas); ask yang ketembus ke atas dibuka lagi di BAWAH harga</small>
         <select id="aFlip">${["off", "alert", "auto"].map(v => `<option value="${v}" ${v === (a.flip || "off") ? "selected" : ""}>${v === "off" ? "off" : v === "alert" ? "alert: kabarin + tombol Flip" : "auto: langsung flip"}</option>`).join("")}</select></label>
     </div>
+    ${a.peakPnlPct != null ? `<p class="muted">Puncak PnL tercatat: <b>${a.peakPnlPct >= 0 ? "+" : ""}${a.peakPnlPct}%</b>${a.trailStopPct != null ? ` · stop trailing saat ini di <b>${a.trailStopPct >= 0 ? "+" : ""}${a.trailStopPct}%</b>` : ""}</p>` : ""}
     <p class="muted">Re-entry = close, jual token ke ${esc(p.quoteSymbol)}, lalu buka lagi bentuk yang sama (${esc(shapeWord(p))}) pakai ${esc(p.quoteSymbol)} saja, tepat di bawah harga saat itu. Tidak ada token yang dibeli.</p>
-    <p class="muted">TP/SL = close + swap. Aksi range nunggu harga di luar <b>${g.holdSec}s</b>, jeda antar aksi <b>${g.cooldownSec}s</b>, maks <b>${g.maxPerDay}×</b>/hari, cuma kalau nilai posisi ≤ <b>${fmtUsd(g.maxNotionalUsd)}</b>. Ubah batas ini di ⚙ Auto (bar Portfolio).</p>
+    <p class="muted">TP / SL / Trailing / Breakeven = close + swap langsung ke USDC via KyberSwap. Aksi range nunggu harga di luar <b>${g.holdSec}s</b>, jeda antar aksi <b>${g.cooldownSec}s</b>, maks <b>${g.maxPerDay}×</b>/hari, cuma kalau nilai posisi ≤ <b>${fmtUsd(g.maxNotionalUsd)}</b>. Ubah batas ini di ⚙ Auto (bar Portfolio).</p>
     <p class="warn">${practice() ? "PRACTICE MODE: auto cuma mensimulasikan, tidak ada yang dikirim." : "LIVE: kalau syaratnya kena, server mengirim transaksi pakai key di .env tanpa nanya lagi."} Re-entry = close, jual, buka lagi, berurutan. Kalau berhenti di tengah, rule dijeda dan nunggu lu.</p>
     <div class="acts"><button class="btn go" id="aSave">Simpan</button><button class="btn" id="aOff">Matikan semua</button><span class="spacer"></span><button class="btn" id="aClose">Tutup</button></div>
     <div class="res" id="aMsg"></div>`;
@@ -820,8 +844,18 @@ function openAuto(p) {
   };
   $("#aOff").onclick = () => send({});
   $("#aSave").onclick = () => {
-    const body = { tp: $("#aTp").value.trim(), sl: $("#aSl").value.trim(), above: $("#aAbove").value, below: $("#aBelow").value, flip: $("#aFlip").value };
-    const does = [body.tp && `TP +${body.tp}%`, body.sl && `SL −${Math.abs(body.sl)}%`, body.above !== "hold" && `naik lewat atas → ${ACT_WORD[body.above]}`, body.below !== "hold" && body.flip === "off" && `turun lewat bawah → ${ACT_WORD[body.below]}`, body.flip !== "off" && `flip bid-ask: ${body.flip}`].filter(Boolean);
+    const body = {
+      tp: $("#aTp").value.trim(), sl: $("#aSl").value.trim(),
+      trailStart: $("#aTrStart").value.trim(), trailDrop: $("#aTrDrop").value.trim(),
+      beAt: $("#aBe").value.trim(),
+      above: $("#aAbove").value, below: $("#aBelow").value, flip: $("#aFlip").value,
+    };
+    const does = [body.tp && `TP +${body.tp}%`, body.sl && `SL −${Math.abs(body.sl)}%`,
+      body.trailDrop && `Trailing stop (aktif +${body.trailStart || 0}%, turun ${body.trailDrop}%)`,
+      body.beAt && `Breakeven stop (aktif +${body.beAt}%)`,
+      body.above !== "hold" && `naik lewat atas → ${ACT_WORD[body.above]}`,
+      body.below !== "hold" && body.flip === "off" && `turun lewat bawah → ${ACT_WORD[body.below]}`,
+      body.flip !== "off" && `flip bid-ask: ${body.flip}`].filter(Boolean);
     if (does.length && !practice() && !confirm(`Nyalain AUTO buat ${posName(p)}?\n\n${does.join("\n")}\n\nServer bakal mengirim transaksi sendiri saat syaratnya kena.`)) return;
     send(body);
   };
@@ -837,7 +871,8 @@ async function setAutoGlobal(patch) {
   try {
     const r = await trade.call("/api/auto/global", patch);
     if (state.pf) { state.pf.auto = r.auto; renderPortfolio(); }
-    if ($("#gSave")) openAutoSettings();
+    if (state.tight) { state.tight.auto = r.auto; if (state.view === "tight") renderTight(); }
+    if ($("#gSave") && !$("#modal").classList.contains("hidden")) openAutoSettings();
     toast(r.auto.global.paused ? "⏸ Semua auto dijeda" : "Setting auto tersimpan");
   } catch (e) { alert(e.message); }
 }
@@ -1101,43 +1136,47 @@ async function openSwap(token) {
 }
 function paintSwap() {
   const d = sw.info;
-  if (!sw.tokens.length) {
-    $("#modalCard").innerHTML = `<h3>🔁 Swap</h3><p class="muted">Nggak ada token sisa di wallet (selain USDC / HYPE). Token yang muncul di sini: yang pernah dipegang posisi lu dan masih ada saldonya.</p><div class="acts"><button class="btn" id="swClose">Tutup</button></div>`;
-    $("#swClose").onclick = closeModal; return;
-  }
   const opts = sw.tokens.map(t => `<option value="${t.token}" ${t.token === sw.token ? "selected" : ""}>${esc(t.symbol || t.token.slice(0, 8))} · ${fmtNum(t.balance)} · ${t.valueUsd ? mU(t.valueUsd) : "harga ?"}</option>`).join("");
   const chip = (attr, v, cur, label) => `<button class="btn mini ${+v === +cur ? "go" : ""}" ${attr}="${v}">${label}</button>`;
-  $("#modalCard").innerHTML = `<h3>🔁 Swap <span class="muted">${d.practice ? "PRACTICE: cuma simulasi" : "LIVE"}</span></h3>
+  const customVal = sw.token && !sw.tokens.some(t => t.token === sw.token) ? sw.token : "";
+  $("#modalCard").innerHTML = `<h3>🔁 Swap → USDC <span class="muted">${d.practice ? "PRACTICE: cuma simulasi" : "LIVE · KyberSwap"}</span></h3>
     <div class="aform">
-      <label>Jual <select id="swTok">${opts}</select></label>
+      ${sw.tokens.length ? `<label>Token wallet <select id="swTok">${opts}</select></label>` : `<p class="muted">Belum ada sisa token dari ladder. Paste alamat kontrak (CA) shitcoin di bawah buat swap langsung ke USDC via KyberSwap.</p>`}
+      <label>Atau CA token lain <input id="swCustom" value="${esc(customVal)}" placeholder="0x… (opsional, untuk token di luar daftar)" spellcheck="false" autocomplete="off"></label>
       <label>Berapa <span class="swchips">${[25, 50, 75, 100].map(v => chip("data-swpct", v, sw.pct, v === 100 ? "MAX" : v + "%")).join(" ")}</span></label>
       <label>Slippage <span class="swchips">${[0.5, 1, 3, 5, 10].map(v => chip("data-swslip", v, sw.slip, v + "%")).join(" ")}
         <input id="swSlip" value="${sw.slip}" inputmode="decimal" style="width:60px"> %</span></label>
     </div>
-    <div id="swQuote" class="swquote muted">quote…</div>
-    <p class="muted small">Dijual ke quote pool token itu (USDC). KyberSwap nyari rute terbaik di semua DEX Elysium; terminal bandingin sama pool Uniswap dan pakai yang lebih gede.
+    <div id="swQuote" class="swquote muted">${sw.token ? "quote…" : "Pilih token atau paste CA 0x… buat quote KyberSwap → USDC."}</div>
+    <p class="muted small">Semua token langsung dijual ke <b>USDC</b> lewat <b>KyberSwap</b> (aggregator seluruh DEX Elysium), dengan fallback pool Uniswap kalau ada.
       Transaksi batal kalau hasilnya di bawah quote − slippage, atau quote-nya > ${d.maxBelowMarketPct}% di bawah harga pool (rute rusak). Ubah default di ⚙ → Swap.</p>
-    <div class="acts"><button class="btn go" id="swGo">Swap</button><span class="spacer"></span><button class="btn" id="swClose">Tutup</button></div>`;
+    <div class="acts"><button class="btn go" id="swGo" ${sw.token ? "" : "disabled"}>Swap → USDC</button><span class="spacer"></span><button class="btn" id="swClose">Tutup</button></div>`;
   $("#swClose").onclick = closeModal;
-  $("#swTok").onchange = e => { sw.token = e.target.value; quoteSwap(); };
+  if ($("#swTok")) $("#swTok").onchange = e => { sw.token = e.target.value; if ($("#swCustom")) $("#swCustom").value = ""; $("#swGo").disabled = !sw.token; quoteSwap(); };
+  $("#swCustom").oninput = e => {
+    const v = e.target.value.trim().toLowerCase();
+    if (/^0x[0-9a-f]{40}$/.test(v)) { sw.token = v; $("#swGo").disabled = false; quoteSwap(true); }
+    else if (!v && sw.tokens.length) { sw.token = $("#swTok") ? $("#swTok").value : sw.tokens[0].token; $("#swGo").disabled = !sw.token; quoteSwap(true); }
+  };
   $("#swSlip").oninput = e => { const v = parseFloat(e.target.value); if (v > 0 && v <= 50) { sw.slip = v; store.set("swapSlip", v); quoteSwap(true); } };
   $("#modalCard").querySelectorAll("[data-swpct]").forEach(b => b.onclick = () => { sw.pct = +b.dataset.swpct; paintSwap(); });
   $("#modalCard").querySelectorAll("[data-swslip]").forEach(b => b.onclick = () => { sw.slip = +b.dataset.swslip; store.set("swapSlip", sw.slip); paintSwap(); });
   $("#swGo").onclick = doSwap;
-  quoteSwap();
+  if (sw.token) quoteSwap();
 }
 function quoteSwap(debounce) {
   clearTimeout(sw.timer);
+  if (!sw.token) return;
   sw.timer = setTimeout(async () => {
     const seq = ++sw.seq, el = $("#swQuote");
     if (!el) return;
-    el.innerHTML = `<span class="spin">⏳</span> quote KyberSwap…`;
+    el.innerHTML = `<span class="spin">⏳</span> quote KyberSwap → USDC…`;
     let r;
     try { r = await getJson(`/api/swap/quote?token=${sw.token}&pct=${sw.pct}&slippage=${sw.slip}`, null, 30000); } catch (e) { r = { ok: false, error: e.message }; }
     if (seq !== sw.seq || !$("#swQuote")) return;
     sw.last = r;
     if (!r.ok || !r.kyber) {
-      $("#swQuote").innerHTML = `<span class="warn">KyberSwap: ${esc(r.error || "nggak ada rute")}</span><br><span class="muted">Swap tetap bisa: terminal jual lewat pool Uniswap (batas ${esc(String(sw.info.maxBelowMarketPct))}% / max loss).</span>`;
+      $("#swQuote").innerHTML = `<span class="warn">KyberSwap: ${esc(r.error || "nggak ada rute")}</span><br><span class="muted">Swap tetap bisa kalau ada pool Uniswap (batas ${esc(String(sw.info.maxBelowMarketPct))}% / max loss).</span>`;
       return;
     }
     const k = r.kyber, bad = r.belowPct != null && r.belowPct > sw.info.maxBelowMarketPct;
@@ -1150,8 +1189,9 @@ function quoteSwap(debounce) {
 }
 async function doSwap() {
   const t = sw.tokens.find(x => x.token === sw.token), r = sw.last;
-  if (!t || !guard()) return;
-  const msg = `Swap ${sw.pct === 100 ? "SEMUA" : sw.pct + "%"} ${t.symbol || ""}${r && r.kyber ? ` → ≈ ${fmtNum(r.kyber.out)} ${r.quote} (minimal ${fmtNum(r.kyber.min)})` : ""}?\n\nSlippage ${sw.slip}%. Dikirim pakai key di .env.`;
+  if (!sw.token || !guard()) return;
+  const sym = (t && t.symbol) || (r && r.symbol) || sw.token.slice(0, 8);
+  const msg = `Swap ${sw.pct === 100 ? "SEMUA" : sw.pct + "%"} ${sym}${r && r.kyber ? ` → ≈ ${fmtNum(r.kyber.out)} ${r.quote} (minimal ${fmtNum(r.kyber.min)})` : " → USDC"}?\n\nSlippage ${sw.slip}%. Dikirim pakai key di .env.`;
   if (!practice() && !confirm(msg)) return;
   const b = $("#swGo");
   b.disabled = true; b.textContent = "jalan…";
@@ -1159,8 +1199,7 @@ async function doSwap() {
   try {
     const s = await trade.call("/api/trade/swap", { token: sw.token, pct: sw.pct, slippage: sw.slip });
     if (!s.ok) throw new Error(s.error);
-    const q = r && r.quote;
-    toast(s.dryRun ? `🧪 swap ${t.symbol} disimulasikan${s.note ? ": " + s.note : ""}` : `✓ ${t.symbol} kejual${s.received ? "" : ""}${s.route ? " · " + s.route : ""}`);
+    toast(s.dryRun ? `🧪 swap ${sym} → USDC disimulasikan${s.note ? ": " + s.note : ""}` : `✓ ${sym} kejual → USDC${s.route ? " · " + s.route : ""}`);
     closeModal();
     if (state.wallet) loadPortfolio();
   } catch (e) { alert("Swap gagal: " + e.message); b.disabled = false; b.textContent = "Swap"; }
@@ -1315,19 +1354,202 @@ function setMode(m) {
   document.querySelectorAll("#mode button").forEach(b => b.classList.toggle("on", b.dataset.m === m));
   if (state.data) renderPools();
 }
+function tightPref(name, fallback) {
+  try { const v = localStorage.getItem(name); return v == null || v === "" ? fallback : v; } catch (e) { return fallback; }
+}
+function saveTightPref(name, value) { try { localStorage.setItem(name, value); } catch (e) {} }
+let tightTimer = null;
+async function loadTight() {
+  const root = $("#tightRoot");
+  const width = tightPref("elyterm.tightWidth", "2");
+  const target = tightPref("elyterm.tightTarget", "5");
+  try {
+    state.tight = await getJson(`/api/tight?width=${encodeURIComponent(width)}&target=${encodeURIComponent(target)}`, null, 20000);
+    const typing = document.activeElement && root.contains(document.activeElement) && /INPUT|SELECT/.test(document.activeElement.tagName);
+    if (!typing) renderTight();
+  } catch (e) {
+    if (!state.tight) root.innerHTML = `<div class="empty">Gagal ambil tight range: ${esc(e.message)}</div>`;
+  }
+  clearTimeout(tightTimer);
+  if (state.view === "tight") tightTimer = setTimeout(loadTight, 20000);
+}
+function renderTight() {
+  const d = state.tight;
+  if (!d) return;
+  const width = d.screen.widthPct, target = d.screen.targetPctPerHour;
+  const usd = tightPref("elyterm.tightUsd", String((state.data && state.data.sizeUsd) || 100));
+  const rows = d.rows || [];
+  $("#tightRoot").innerHTML = `
+    <div class="tightwrap">
+      <div class="tbox">
+        <h3>Cari pool buat range sempit</h3>
+        <p class="muted">${esc(d.note || "")} Sumber fee: ${esc(d.feeSource || "?")}. ${d.snapshotAgeSec == null ? "" : "Snapshot pool " + Math.round(d.snapshotAgeSec) + " dtk."}</p>
+        <div class="tacts">
+          <label>lebar % <input id="tw" value="${width}" style="width:64px" inputmode="decimal"></label>
+          <label>target %/jam <input id="tt" value="${target}" style="width:64px" inputmode="decimal" title="Selera lo, bukan patokan aman"></label>
+          <label>ukuran $ <input id="tu" value="${esc(usd)}" style="width:72px" inputmode="decimal"></label>
+          <button class="btn" id="tReload">Terapkan</button>
+        </div>
+        <p class="muted">${d.scanned} pool di-scan dari snapshot · ${d.listed} di daftar (butuh beberapa kali lolos biar tidak kedip) · ${d.rejected} tidak lolos filter. Yang tidak lolos tetap ditampilkan dengan alasannya: lu yang mutusin. Pool mana pun (tanpa hook) juga bisa dibuka dari tombol 🎯 tight di detail pool.</p>
+      </div>
+      <div class="tgrid">${rows.length ? rows.map(tightCard).join("") : `<div class="empty">Belum ada pool yang lolos filter: sampel tipis, data basi, spacing terlalu kasar, atau gerak harga lebih lebar dari range. Coba lebar lebih besar atau target lebih rendah.</div>`}</div>
+      ${autoBox(d)}
+    </div>`;
+  $("#tReload").onclick = () => {
+    saveTightPref("elyterm.tightWidth", $("#tw").value);
+    saveTightPref("elyterm.tightTarget", $("#tt").value);
+    saveTightPref("elyterm.tightUsd", $("#tu").value);
+    loadTight().then(renderTight);
+  };
+  $("#tightRoot").querySelectorAll("[data-plan]").forEach(b => b.onclick = () => openTightPlan(b.dataset.plan));
+  $("#tGSave").onclick = () => setAutoGlobal({
+    holdSec: $("#tGHold").value, cooldownSec: $("#tGCool").value, maxPerDay: $("#tGMax").value,
+    maxNotionalUsd: $("#tGNot").value, slippageBps: $("#tGSlip").value,
+  });
+  $("#tGPause").onclick = () => setAutoGlobal({ paused: !((d.auto || {}).global || {}).paused });
+}
+function tightCard(c) {
+  const v = c.verdict || {}, band = c.band;
+  const gross = v.grossPctPerHour == null ? "--" : v.grossPctPerHour.toFixed(2) + "%/jam";
+  const apr = v.simpleAprPct == null ? "--" : Math.round(v.simpleAprPct).toLocaleString("en-US") + "%";
+  return `<article class="tcard ${c.listed ? "listed" : ""}">
+    <h3>${esc(c.symbol || "?")} <span class="muted">${esc(c.quoteSymbol || "")} ${esc(c.dex || "")}</span> <span class="st ${v.status === "lolos filter" ? "ok" : ""}">${c.listed ? "di daftar" : esc(v.status || "")}</span></h3>
+    <div class="tnums">
+      <span><small>fee pool/TVL</small><b>${gross}</b></span>
+      <span><small>APR sederhana</small><b>${apr}</b></span>
+      <span><small>lebar di grid</small><b>${band ? band.actualWidthPct.toFixed(2) + "%" + (band.spacingCoarse ? " (grid kasar)" : "") : "--"}</b></span>
+      <span><small>TVL</small><b>${fmtUsd(c.tvlUsd)}</b></span>
+      <span><small>gerak 1 jam</small><b class="${band && v.movePct > band.actualWidthPct ? "warn" : ""}">${v.movePct == null ? "--" : v.movePct.toFixed(1) + "%"}</b></span>
+    </div>
+    <div class="muted">${esc(v.label || "")} · ${esc(v.confidence || "")}</div>
+    ${(v.notes || []).concat(v.rejects || []).slice(0, 3).map(x => `<div class="muted">${esc(x)}</div>`).join("")}
+    <div class="tacts">
+      ${c.supported ? `<button class="btn go" data-plan="${esc(c.pool)}">Buka tight…</button>` : `<span class="muted">tidak didukung (hook / fee dinamis / spacing)</span>`}
+    </div>
+  </article>`;
+}
+function autoBox(d) {
+  const a = d.auto || {}, g = a.global || {}, rules = a.rules || {};
+  const names = {};
+  for (const r of (state.pf && state.pf.rows) || []) names[r.id] = posName(r);
+  const list = Object.entries(rules).map(([id, r]) => {
+    const what = [r.tp && `TP +${r.tp}%`, r.sl && `SL ${r.sl}%`, r.trailDrop && `📈 trail ${r.trailStart ? "+" + r.trailStart + "%/" : ""}−${r.trailDrop}%`,
+      r.beAt && `🛡 BE +${r.beAt}%`, r.above && r.above !== "hold" && `↑ ${ACT_WORD[r.above]}`,
+      r.below && r.below !== "hold" && `↓ ${ACT_WORD[r.below]}`, r.flip && r.flip !== "off" && `🔁 flip ${r.flip}`].filter(Boolean).join(" · ");
+    return `<div class="arow"><b>${esc(names[id] || r.symbol || id)}</b> <span class="muted">${esc(id)}</span> · ${esc(what)} · <span class="${r.status === "armed" ? "pos" : r.status === "done" ? "muted" : "warn"}">${esc(r.status)}</span>${r.msg ? ` <span class="muted">${esc(r.msg)}</span>` : ""}</div>`;
+  }).join("") || `<div class="muted">Belum ada rule. Pasang dari dropdown TP / trailing / re-entry / flip di Portfolio, atau langsung saat buka tight.</div>`;
+  const when = t => t ? new Date(t * 1000).toLocaleTimeString() : "";
+  const log = (d.log || []).slice().reverse().map(x => `<div class="muted">${when(x.ts)} · ${esc(x.symbol || x.id || "")} · ${esc(x.kind || "")} ${esc(x.action || "")} ${esc(x.reason || x.error || "")}</div>`).join("") || `<div class="muted">log kosong</div>`;
+  return `<div class="tbox">
+    <h3>Auto ${g.paused ? "· ⏸ DIJEDA" : ""} <span class="muted">${d.practice ? "PRACTICE: cuma simulasi" : "LIVE"} · dicek tiap ${d.autoCheckSec || 60} dtk di proses server</span></h3>
+    <p class="muted">Batas ini berlaku buat semua rule range (re-entry / close saat keluar range). TP, SL, trailing stop, dan breakeven langsung jalan.</p>
+    <div class="aform cols">
+      <label>tahan di luar range <span><input id="tGHold" value="${g.holdSec}" inputmode="numeric"> dtk</span></label>
+      <label>jeda antar aksi <span><input id="tGCool" value="${g.cooldownSec}" inputmode="numeric"> dtk</span></label>
+      <label>maks aksi / posisi / hari <span><input id="tGMax" value="${g.maxPerDay}" inputmode="numeric"> ×</span></label>
+      <label>maks nilai posisi <span>$ <input id="tGNot" value="${g.maxNotionalUsd}" inputmode="decimal"></span></label>
+      <label>slippage swap buka tight <span><input id="tGSlip" value="${g.slippageBps}" inputmode="numeric"> bps</span></label>
+    </div>
+    <div class="tacts"><button class="btn go" id="tGSave">Simpan batas</button><button class="btn ${g.paused ? "" : "kill"}" id="tGPause">${g.paused ? "▶ Lanjutkan semua auto" : "⏸ Jeda semua auto"}</button></div>
+    <h3 style="margin-top:12px">Rule yang terpasang</h3>${list}
+    <h3 style="margin-top:12px">Log</h3>${log}
+  </div>`;
+}
+function openTightPlan(pool) {
+  const g = autoGlobal();
+  const card = ((state.tight && state.tight.rows) || []).find(r => r.pool === pool) || findRow(pool) || {};
+  $("#modalCard").classList.remove("wide");
+  $("#modalCard").innerHTML = `
+    <h3>🎯 Buka tight ${esc(card.symbol || "")} <span class="muted">${esc(card.quoteSymbol || "")} ${esc(card.dex || "")}</span></h3>
+    <div class="acts">
+      <label>$ <input id="pUsd" value="${esc(tightPref("elyterm.tightUsd", String((state.data && state.data.sizeUsd) || 100)))}" style="width:80px" inputmode="decimal"></label>
+      <label>lebar % <input id="pWidth" value="${esc(tightPref("elyterm.tightWidth", "2"))}" style="width:60px" inputmode="decimal"></label>
+      <label>slippage bps <input id="pSlip" value="${g.slippageBps || 100}" style="width:60px" inputmode="numeric"></label>
+    </div>
+    <div id="pBody" class="muted" style="margin:10px 0">Hitung…</div>
+    <div class="aform">
+      <label>Kalau harga NAIK lewat atas range <select id="pAbove"><option value="hold">diam</option><option value="reentry">re-entry (range sama, quote saja)</option><option value="close">close + swap → USDC</option></select></label>
+      <label>Kalau harga TURUN lewat bawah range <select id="pBelow"><option value="hold">diam</option><option value="reentry">re-entry (range sama, quote saja)</option><option value="close">close + swap → USDC</option></select></label>
+      <label>Take profit, PnL ≥ <span><input id="pTp" placeholder="off" inputmode="decimal"> %</span></label>
+      <label>Stop loss, PnL ≤ −<span><input id="pSl" placeholder="off" inputmode="decimal"> %</span></label>
+      <label>📈 Trailing stop (aktif +% / turun −%) <span><input id="pTrStart" placeholder="0" style="width:52px" inputmode="decimal">% / −<input id="pTrDrop" placeholder="off" style="width:52px" inputmode="decimal">%</span></label>
+    </div>
+    <p class="muted">Rule di atas langsung nempel ke posisi yang kebuka (bisa diubah di Portfolio). Di practice mode tidak ada posisi yang dibuat, jadi rule tidak dipasang.</p>
+    <div class="acts"><button class="btn go" id="pGo" ${trade.ready() ? "" : "disabled"} title="${esc(trade.why())}">${trade.ready() ? (practice() ? "🧪 Simulasi" : "⚡ Buka tight") : "🔒 " + esc(trade.why())}</button><span class="spacer"></span><button class="btn" id="pClose">Tutup</button></div>
+    <div class="res" id="pMsg"></div>`;
+  $("#modal").classList.remove("hidden");
+  $("#pAbove").value = tightPref("elyterm.tightAbove", "hold");
+  $("#pBelow").value = tightPref("elyterm.tightBelow", "hold");
+  $("#pClose").onclick = closeModal;
+  let rev = null, timer = null, seq = 0;
+  const vals = () => ({ usd: parseFloat($("#pUsd").value) || 0, widthPct: parseFloat($("#pWidth").value) || 0, slippageBps: parseInt($("#pSlip").value, 10) || 100 });
+  async function plan() {
+    const my = ++seq, v = vals();
+    if (!(v.usd > 0) || !(v.widthPct > 0)) { $("#pBody").innerHTML = `<span class="neg">Isi ukuran dan lebar.</span>`; rev = null; return; }
+    let r;
+    try { r = await post("/api/tight/plan", Object.assign({ pool }, v)); } catch (e) { r = { ok: false, error: e.message }; }
+    if (my !== seq || !$("#pBody")) return;
+    if (!r.ok) { rev = null; $("#pBody").innerHTML = `<span class="neg">${esc(r.error || "plan gagal")}</span>`; return; }
+    rev = r;
+    const band = r.band, net = r.net || {}, sizePct = r.tvlUsd ? v.usd / r.tvlUsd * 100 : null;
+    $("#pBody").innerHTML = `<div class="tnums">
+        <span><small>range di grid pool</small><b>${band.actualWidthPct.toFixed(2)}%${band.spacingCoarse ? " (grid lebih kasar dari yang diminta)" : ""}</b></span>
+        <span><small>tick</small><b>${band.tickLower} → ${band.tickUpper}</b></span>
+        <span><small>di-swap dulu</small><b>${r.swapFrac != null ? (r.swapFrac * 100).toFixed(0) + "% ≈ " + fmtUsd(v.usd * r.swapFrac) : "--"}</b></span>
+        <span><small>ukuran vs TVL</small><b class="${sizePct > 25 ? "warn" : ""}">${sizePct == null ? "--" : sizePct.toFixed(1) + "%"}</b></span>
+      </div>
+      <div>${(r.steps || []).map(s => `<span title="${esc(s.note)}">${s.n}. <b>${esc(s.what)}</b> ${s.usd != null ? fmtUsd(s.usd) : ""}</span>`).join(" → ")}</div>
+      <div class="muted" style="margin-top:6px">${esc(r.flowNote || "")}</div>
+      <div class="muted">${net.known ? `Proxy fee 1 jam ${fmtUsd(net.grossUsd)} − fee swap ${fmtUsd(net.swapCostUsd)}. ${esc(r.costNote || "")}` : esc(net.note || "")}</div>`;
+  }
+  ["#pUsd", "#pWidth", "#pSlip"].forEach(s => { $(s).oninput = () => { clearTimeout(timer); timer = setTimeout(plan, 300); }; });
+  plan();
+  $("#pGo").onclick = async () => {
+    if (!trade.ready() || !rev) return;
+    const v = vals();
+    const rule = {
+      above: $("#pAbove").value, below: $("#pBelow").value,
+      tp: $("#pTp").value.trim(), sl: $("#pSl").value.trim(),
+      trailStart: $("#pTrStart").value.trim(), trailDrop: $("#pTrDrop").value.trim(),
+    };
+    if (!practice() && !confirm(`Buka tight ${card.symbol || ""}?\n${fmtUsd(v.usd)} · range ${rev.band.actualWidthPct.toFixed(2)}% · slippage maks ${v.slippageBps / 100}%\n${rule.above !== "hold" || rule.below !== "hold" ? `Auto: atas → ${ACT_WORD[rule.above]}, bawah → ${ACT_WORD[rule.below]}\n` : ""}Wallet ${short(trade.info.wallet)}. Ini kirim transaksi beneran (swap, lalu mint).`)) return;
+    saveTightPref("elyterm.tightUsd", String(v.usd));
+    saveTightPref("elyterm.tightAbove", rule.above);
+    saveTightPref("elyterm.tightBelow", rule.below);
+    const btn = $("#pGo");
+    btn.disabled = true;
+    activity.kick();
+    $("#pMsg").textContent = practice() ? "Simulasi di chain…" : "Swap + mint… (±10–60 detik, jangan ditutup)";
+    try {
+      const s = await trade.call("/api/trade/tight-open", Object.assign({ pool, symbol: card.symbol, rule }, v));
+      if (!$("#pMsg")) return;
+      setTimeout(() => { const m = $("#pMsg"); if (m) m.scrollIntoView({ block: "nearest" }); }, 0);
+      $("#pMsg").innerHTML = s.ok
+        ? `${stepsHtml(s)}<br>${s.dryRun ? "✓ Simulasi lolos." : `✓ Tight kebuka${(s.positions || []).length ? ": NFT #" + s.positions.join(", #") : ""}${s.ruleArmed ? " · auto terpasang" : ""}.`}${practiceNote(s)}`
+        : `<span class="neg">✗ ${esc(s.stage || "")} ${esc(s.error || "gagal")}${s.sent ? "<br>Sebagian transaksi sudah terkirim (token ada di wallet). Cleanup bisa jual balik." : ""}</span>`;
+      if (s.ok && !s.dryRun) { loadPortfolio(true); setTimeout(() => loadPortfolio(true), 6000); }
+    } catch (e) { if ($("#pMsg")) $("#pMsg").innerHTML = `<span class="neg">✗ ${esc(e.message || e)}</span>`; }
+    finally { btn.disabled = !trade.ready(); }
+  };
+}
+document.addEventListener("click", e => { const b = e.target.closest("[data-tightopen]"); if (b) openTightPlan(b.dataset.tightopen); });
 function setView(v) {
   state.view = v;
   document.querySelectorAll(".tab").forEach(b => b.classList.toggle("on", b.dataset.view === v));
   $("#viewPools").classList.toggle("hidden", v !== "pools");
   $("#viewPortfolio").classList.toggle("hidden", v !== "portfolio");
+  $("#viewTight").classList.toggle("hidden", v !== "tight");
   document.body.classList.toggle("pf", v === "portfolio");
+  document.body.classList.toggle("tight", v === "tight");
   store.set("view", v);
   paintBottom();
   if (v === "portfolio" && !state.pf && $("#wallet").value.trim()) loadPortfolio();
+  if (v === "tight") loadTight();
 }
 function paintBottom() {
   document.querySelectorAll("#bottomnav button").forEach(b => b.classList.toggle("on",
-    b.dataset.view === "portfolio" ? state.view === "portfolio"
+    b.dataset.view === "tight" ? state.view === "tight"
+      : b.dataset.view === "portfolio" ? state.view === "portfolio"
       : state.view === "pools" && state.mode === b.dataset.m));
 }
 function paintBell() {
