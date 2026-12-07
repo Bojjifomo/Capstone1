@@ -1,4 +1,5 @@
 """Background loop for the app: sync, score, repeat every SYNC_MINUTES."""
+import fcntl
 import threading
 import time
 import traceback
@@ -45,6 +46,23 @@ class Worker:
 
     def start(self):
         threading.Thread(target=self._loop, daemon=True).start()
+
+    def _hold_lock(self):
+        """One worker per database. A second app (another port) logs and waits
+        instead of pricing the same positions twice."""
+        if getattr(self, "_lockf", None):
+            return True
+        try:
+            config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            fh = open(config.DATA_DIR / "worker.lock", "a+")
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except OSError as e:
+            self.log(f"Couldn't lock the database ({e}); continuing anyway")
+            return True
+        self._lockf = fh
+        return True
 
     def kick(self):
         self._wake.set()
@@ -93,6 +111,16 @@ class Worker:
                 continue
             con = None
             try:
+                if not self._hold_lock():
+                    self.state = "idle"
+                    self.notice = ("Another Wallet Finder is already using this database "
+                                   "(an older window on another port). This one is not syncing, "
+                                   "so the two don't fight over SQLite or double the RPC load. "
+                                   "Close the other Terminal window.")
+                    self.log(self.notice)
+                    self._wake.wait(30)
+                    self._wake.clear()
+                    continue
                 con = db.connect()
                 rpc, call_rpc = make_rpcs(cfg)
                 if not self._ranked_once:  # current rules on the board now, not after a long sync
@@ -101,18 +129,19 @@ class Worker:
                     self.log("Rank: re-ranking what is already priced with the current rules…")
                     self.log(f"Ranked {Scorer(con, call_rpc, cfg, self.log).rerank():,} wallets")
                     self.publish(con, cfg)
+                cap = int(float(cfg.get("RPC_CALLS_PER_DAY") or 0))
+                over_cap = cap > 0 and calls_today(con) >= cap
                 self.state = "syncing"
                 self.log("Sync: scanning new LP activity…")
                 res = indexer.sync(con, rpc, cfg, self.log, max_segments=SEGMENTS_PER_CYCLE,
-                                   stop=lambda: self._stop, call_rpc=call_rpc)
+                                   stop=lambda: self._stop, call_rpc=call_rpc, backfill=not over_cap)
                 self.progress = res
-                if not res["done"]:
+                if not res["done"] and not over_cap:
                     left = res["back"] - res["target"]
                     self.log(f"Backfill: {left:,} blocks of history still to load")
                     wait = 1
                 self.state = "scoring"
                 self.log("Score: pricing positions and ranking wallets…")
-                cap = int(float(cfg.get("RPC_CALLS_PER_DAY") or 0))
                 used = calls_today(con) + rpc.calls + (call_rpc.calls if call_rpc is not rpc else 0)
                 budget = max(0, cap - used) if cap > 0 else None
                 out = Scorer(con, call_rpc, cfg, self.log).run(stop=lambda: self._stop, budget=budget)

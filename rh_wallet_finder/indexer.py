@@ -208,7 +208,7 @@ def refresh_wallets(con):
     """)
 
 
-def sync(con, rpc, cfg, log=print, max_segments=None, stop=lambda: False, call_rpc=None):
+def sync(con, rpc, cfg, log=print, max_segments=None, stop=lambda: False, call_rpc=None, backfill=True):
     """Catch up to the head, then keep filling history back to BACKFILL_DAYS.
 
     rpc does eth_getLogs; call_rpc (default: the same) the multicalls."""
@@ -241,7 +241,7 @@ def sync(con, rpc, cfg, log=print, max_segments=None, stop=lambda: False, call_r
         set_meta(con, "fwd_block", fwd)
         con.commit()
     # history, newest first
-    while back > target and not stop() and (max_segments is None or seg < max_segments):
+    while backfill and back > target and not stop() and (max_segments is None or seg < max_segments):
         s = max(target, back - SEGMENT_BLOCKS)
         run(s, back - 1)
         back = s

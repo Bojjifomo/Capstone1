@@ -38,8 +38,14 @@ jobs:
             workdir: higround
             command: python -m unittest discover -s tests
           - program: rh_wallet_finder
+            workdir: rh_wallet_finder
+            command: python -m unittest discover -s tests
+          - program: elysium_wallet_finder
+            workdir: elysium_wallet_finder
+            command: python -m unittest discover -s tests
+          - program: wallet-finder-harness
             workdir: .
-            command: python -m unittest discover -s rh_wallet_finder/tests
+            command: python ci/bench_wallet_finder.py
           - program: rh_terminal
             workdir: .
             command: python -m unittest rh_terminal.tests.test_rh_terminal

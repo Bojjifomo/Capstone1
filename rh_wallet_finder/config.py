@@ -82,6 +82,10 @@ DEFAULTS = {
     "SELL_SLIPPAGE_PCT": "1.0",
     # Scoring budget per run, in positions valued.
     "SCORE_POSITIONS_PER_RUN": "4000",
+    # Older (>METRIC_DAYS) history positions priced per run (0 = skip old history).
+    "HISTORY_POSITIONS_PER_RUN": "200",
+    # Price unlabelled bot wallets (hold < 5m or > 100 trades/day). 0 = skip to save RPC.
+    "PRICE_BOTS": "0",
     # RPC calls the worker may make per day (UTC), all kinds; 0 = no limit. Once
     # reached, pricing waits for the next day (most important positions first).
     "RPC_CALLS_PER_DAY": "0",
