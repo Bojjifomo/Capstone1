@@ -91,6 +91,25 @@ class CliTest(SeededDB):
             self.assertIn("--quote", argv)
             self.assertEqual(argv[argv.index("--min-mcap") + 1], "500000.0")
 
+    def test_db_stats_and_copy_backtest(self):
+        import time as _t
+        st = json.loads(T.rh_db_stats({}))
+        self.assertEqual(st["tables"]["wallets"], 1)
+        self.assertIn("pos_owner_minted_close", st["indexes"])
+        now = int(_t.time())
+        con = db.connect(self.path)
+        con.execute("""INSERT INTO positions(token_id, owner, pool, open_block, open_ts, close_ts, minted, valued,
+                       dep_usd, fee_usd, pnl_usd, cost_usd, tok_out_usd, launch)
+                       VALUES(1, ?, '0xpool', 100, ?, ?, 1, 1, 500.0, 25.0, 50.0, 5.0, 200.0, 0)""",
+                    (self.W, now - 7200, now - 3600))
+        con.commit()
+        con.close()
+        bt = json.loads(T.copy_backtest({"chain": "rh", "wallet": self.W, "capital_usd": 1000, "slippage_pct": 1.0}))
+        # scale=2x; extra_slip = 200 * 1% = $2; sim_pnl = (50 - 2) * 2 = $96
+        self.assertEqual(bt["trades"], 1)
+        self.assertAlmostEqual(bt["sim_net_pnl_usd"], 96.0, places=2)
+        self.assertAlmostEqual(bt["sim_fees_usd"], 50.0, places=2)
+
 
 class Block(NS):
     pass

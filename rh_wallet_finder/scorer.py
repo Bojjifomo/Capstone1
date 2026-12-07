@@ -52,6 +52,7 @@ MAX_TOKEN_USD = 1e7
 MAX_MCAP_USD = 1e10
 # ...and a position paying back over 1000x its deposit (and $10k+ more) is one too
 MAX_RETURN = 1000
+PRICE_BUCKET_BLOCKS = 600  # ~60s on ~0.1s chains: reuse ETH/USD oracle across nearby blocks
 
 
 def sample(rows):
@@ -114,6 +115,19 @@ class Scorer:
         self.tokens = {r["addr"]: dict(r) for r in con.execute("SELECT * FROM tokens")}
         self.slip = float(cfg["SELL_SLIPPAGE_PCT"]) / 100
         self.multiday_s = float(cfg.get("MULTIDAY_HOURS") or 2) * 3600
+        self._eth_cache = {r[0]: r[1] for r in con.execute("SELECT bucket, price_usd FROM eth_prices")}
+
+    def _cached_eth(self, blk):
+        return self._eth_cache.get(blk // PRICE_BUCKET_BLOCKS)
+
+    def _store_eth(self, entries):
+        if not entries:
+            return
+        self._eth_cache.update(entries)
+        self.con.executemany(
+            "INSERT OR REPLACE INTO eth_prices(bucket, price_usd) VALUES(?, ?)",
+            list(entries.items()),
+        )
 
     def pool_info(self, pid):
         p = self.pools.get(pid)
@@ -136,6 +150,8 @@ class Scorer:
         ids = list(token_ids)
         groups = {}
         opened = {}
+        unpriceable = []
+        blank = lambda e: (2, None, None, None, None, None, None, None, e["block"], e["log_index"])  # noqa: E731
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
             q = ",".join("?" * len(part))
@@ -143,39 +159,55 @@ class Scorer:
                     f"SELECT e.block, e.log_index, e.token_id, e.pool, e.tl, e.tu, e.delta, p.open_block "
                     f"FROM events e LEFT JOIN positions p ON p.token_id = e.token_id "
                     f"WHERE e.token_id IN ({q}) AND e.v_state=0 ORDER BY e.block, e.log_index", part):
-                groups.setdefault((r["token_id"], r["block"]), []).append(dict(r))
-                opened[r["token_id"]] = r["open_block"]
+                row = dict(r)
+                if self.pool_info(row["pool"]) is None:
+                    unpriceable.append(blank(row))
+                    continue
+                groups.setdefault((row["token_id"], row["block"]), []).append(row)
+                opened[row["token_id"]] = row["open_block"]
+        if unpriceable:
+            self.con.executemany("UPDATE events SET v_state=?, a0=?, a1=?, f0=?, f1=?, u0=?, u1=?, lp_fee=? "
+                                 "WHERE block=? AND log_index=?", unpriceable)
         if not groups:
             return 0
         by_block = {}
         for key in groups:
             by_block.setdefault(key[1], []).append(key)
-        calls, plan = [], []  # plan: per call, (keys, pools, {key: (posinfo index, feegrowth index) or None})
+        calls, plan = [], []  # plan: per call, (blk, keys, pools, n_oracle, cached_eth, where)
         eth_pools = config.ETH_USD_POOLS[:2]
+        # Track oracle buckets we are already fetching in this batch so we don't duplicate
         for blk, keys in by_block.items():
             for j in range(0, len(keys), EVENTS_PER_CALL):
                 part = keys[j:j + EVENTS_PER_CALL]
                 pools = list(dict.fromkeys(groups[k][0]["pool"] for k in part))
-                sub = [(config.STATE_VIEW, C.cd_slot0(p)) for p in eth_pools + pools]
+                need_eth = any((self.pool_info(p) or {}).get("kind") == "eth" for p in pools)
+                cached_eth = self._cached_eth(blk) if need_eth else None
+                oracle = eth_pools if (need_eth and cached_eth is None) else []
+                sub = [(config.STATE_VIEW, C.cd_slot0(p)) for p in oracle + pools]
                 where = {}
+                fg_idx = {}
                 for k in part:
                     e = groups[k][0]
                     if opened.get(k[0]) == blk:
                         where[k] = None  # minted in this block: nothing earned yet
                         continue
-                    where[k] = (len(sub), len(sub) + 1)
-                    sub += [(config.STATE_VIEW, C.cd_position_info(e["pool"], config.POSITION_MANAGER,
-                                                                   e["tl"], e["tu"], k[0])),
-                            (config.STATE_VIEW, C.cd_fee_growth_inside(e["pool"], e["tl"], e["tu"]))]
+                    pos_i = len(sub)
+                    sub.append((config.STATE_VIEW, C.cd_position_info(e["pool"], config.POSITION_MANAGER,
+                                                                      e["tl"], e["tu"], k[0])))
+                    fg_key = (e["pool"], e["tl"], e["tu"])
+                    if fg_key not in fg_idx:
+                        fg_idx[fg_key] = len(sub)
+                        sub.append((config.STATE_VIEW, C.cd_fee_growth_inside(e["pool"], e["tl"], e["tu"])))
+                    where[k] = (pos_i, fg_idx[fg_key])
                 calls.append(("eth_call", [{"to": config.MULTICALL3, "data": C.encode_aggregate3(sub)},
                                            hex(blk - 1)]))
-                plan.append((part, pools, where))
+                plan.append((blk, part, pools, len(oracle), cached_eth, where))
         results = self.rpc.batch(calls, size=10)  # replies carry many reads each: keep a batch's reply small
         updates = []
+        new_eth = {}
         failed = 0
         first_err = None
-        blank = lambda e: (2, None, None, None, None, None, None, None, e["block"], e["log_index"])  # noqa: E731
-        for (part, pools, where), ret in zip(plan, results):
+        for (blk, part, pools, n_oracle, cached_eth, where), ret in zip(plan, results):
             if isinstance(ret, Exception) or not ret:
                 failed += len(part)
                 first_err = first_err or ret
@@ -185,8 +217,10 @@ class Scorer:
             except (ValueError, IndexError):
                 failed += len(part)
                 continue
-            eth = eth_usd(res[:len(eth_pools)])
-            slots = dict(zip(pools, res[len(eth_pools):len(eth_pools) + len(pools)]))
+            eth = eth_usd(res[:n_oracle]) if n_oracle else cached_eth
+            if n_oracle and eth is not None:
+                new_eth[blk // PRICE_BUCKET_BLOCKS] = eth
+            slots = dict(zip(pools, res[n_oracle:n_oracle + len(pools)]))
             for key in part:
                 evs = groups[key]
                 pinfo = self.pool_info(evs[0]["pool"])
@@ -213,6 +247,7 @@ class Scorer:
                                     e["block"], e["log_index"]))
         self.con.executemany("UPDATE events SET v_state=?, a0=?, a1=?, f0=?, f1=?, u0=?, u1=?, lp_fee=? "
                              "WHERE block=? AND log_index=?", updates)
+        self._store_eth(new_eth)
         if failed == len(groups):
             hint = ""
             if any(w in str(first_err).lower() for w in ("trie", "state", "archive", "pruned", "historical")):
@@ -235,22 +270,40 @@ class Scorer:
             rows += [dict(r) for r in self.con.execute(
                 f"SELECT token_id, pool, tl, tu FROM positions WHERE token_id IN ({q})", part)]
         out = {}
-        for i in range(0, len(rows), 90):
-            part = rows[i:i + 90]
-            calls = [(config.STATE_VIEW, C.cd_slot0(p)) for p in config.ETH_USD_POOLS[:2]]
+        for i in range(0, len(rows), 110):
+            part = rows[i:i + 110]
+            pools = list(dict.fromkeys(r["pool"] for r in part if self.pool_info(r["pool"])))
+            if not pools:
+                continue
+            need_eth = any((self.pool_info(p) or {}).get("kind") == "eth" for p in pools)
+            oracle = config.ETH_USD_POOLS[:2] if need_eth else []
+            calls = [(config.STATE_VIEW, C.cd_slot0(p)) for p in oracle + pools]
+            pos_where = []
+            fg_idx = {}
             for r in part:
-                calls += [(config.STATE_VIEW, C.cd_slot0(r["pool"])),
-                          (config.STATE_VIEW, C.cd_position_info(r["pool"], config.POSITION_MANAGER,
-                                                                 r["tl"], r["tu"], r["token_id"])),
-                          (config.STATE_VIEW, C.cd_fee_growth_inside(r["pool"], r["tl"], r["tu"]))]
+                if not self.pool_info(r["pool"]):
+                    pos_where.append(None)
+                    continue
+                pi_i = len(calls)
+                calls.append((config.STATE_VIEW, C.cd_position_info(r["pool"], config.POSITION_MANAGER,
+                                                                    r["tl"], r["tu"], r["token_id"])))
+                fg_key = (r["pool"], r["tl"], r["tu"])
+                if fg_key not in fg_idx:
+                    fg_idx[fg_key] = len(calls)
+                    calls.append((config.STATE_VIEW, C.cd_fee_growth_inside(r["pool"], r["tl"], r["tu"])))
+                pos_where.append((pi_i, fg_idx[fg_key]))
             try:
                 res = multicall(self.rpc, calls, block)
             except Exception as e:  # noqa: BLE001 - keep scoring the rest
                 self.log(f"  open value read failed: {e}")
                 continue
-            eth = eth_usd(res[:2])
-            for j, r in enumerate(part):
-                s0, pos, fg = res[2 + 3 * j:5 + 3 * j]
+            eth = eth_usd(res[:len(oracle)]) if oracle else None
+            slots = dict(zip(pools, res[len(oracle):len(oracle) + len(pools)]))
+            for r, where in zip(part, pos_where):
+                if where is None:
+                    continue
+                s0 = slots.get(r["pool"])
+                pos, fg = res[where[0]], res[where[1]]
                 pinfo = self.pool_info(r["pool"])
                 slot = C.decode_slot0(s0) if s0 else None
                 if not (pinfo and slot and slot["sqrtp"] and pos and fg):
@@ -404,18 +457,26 @@ class Scorer:
         people, bots = self.candidates(now, w0)
         cands = people + bots
         bot_list, bots = bots, set(bots)
+        price_bots = int(float(cfg.get("PRICE_BOTS") or 0)) > 0
+        hist_cap = int(float(cfg.get("HISTORY_POSITIONS_PER_RUN") if cfg.get("HISTORY_POSITIONS_PER_RUN") is not None else 200))
         # each wallet's positions in the window, closed ones first (latest close first),
         # then open ones: [(token_id, closed, valued, pool, open_block)]
-        newest = {}
-        for w in cands:
-            newest[w] = con.execute("""
-                SELECT token_id, close_ts IS NOT NULL, valued, pool, open_block FROM positions
-                WHERE owner=? AND minted=1 AND (close_ts IS NULL OR close_ts >= ?)
-                ORDER BY close_ts IS NULL, COALESCE(close_ts, open_ts) DESC, open_block DESC LIMIT ?""",
-                                    (w, w0, BOT_DEPTH if w in bots else PER_WALLET)).fetchall()
+        newest = {w: [] for w in cands}
+        for r in self._owner_chunks(cands, """
+                SELECT owner, token_id, close_ts IS NOT NULL, valued, pool, open_block,
+                       COALESCE(close_ts, open_ts) AS sort_ts
+                FROM positions
+                WHERE owner IN ({q}) AND minted=1 AND IFNULL(launch, 0)=0
+                  AND (close_ts IS NULL OR close_ts >= ?)""", (w0,)):
+            newest[r[0]].append((r[1], r[2], r[3], r[4], r[5], r[6]))
+        for w, rows in newest.items():
+            rows.sort(key=lambda x: (0 if x[1] else 1, -(x[5] or 0), -(x[4] or 0)))
+            cap_w = BOT_DEPTH if w in bots else PER_WALLET
+            newest[w] = [x[:5] for x in rows[:cap_w]]
         deep = self.promising(people, w0)
-        rounds = [[sample(newest[w]) for w in people]] + [[newest[w][:d] for w in deep] for d in DEPTHS] \
-            + [[newest[w][:BOT_DEPTH] for w in bot_list]]
+        rounds = [[sample(newest[w]) for w in people]] + [[newest[w][:d] for w in deep] for d in DEPTHS]
+        if price_bots:
+            rounds += [[newest[w][:BOT_DEPTH] for w in bot_list]]
         todo, seen = [], set()
         for lists in rounds:
             for rows in lists:
@@ -429,11 +490,13 @@ class Scorer:
         # room left once the window is priced: older positions of the wallets that rate well
         older = []
         good = self.rated_well(people)
-        if len(todo) < per_run and good:
-            older = self.history_todo(good, w0, per_run - len(todo))
+        hist_room = min(per_run - len(todo), hist_cap) if hist_cap > 0 else 0
+        if hist_room > 0 and good:
+            older = self.history_todo(good, w0, hist_room)
             todo += older
-        self.log(f"  {len(cands):,} candidate wallets ({len(deep):,} priced in full, {len(bots):,} bots last), "
-                 f"pricing {len(todo):,} positions" + (f" ({len(older):,} of them older history)" if older else "")
+        self.log(f"  {len(cands):,} candidate wallets ({len(deep):,} priced in full, {len(bots):,} bots"
+                 + (" skipped)" if not price_bots else " last)")
+                 + f", pricing {len(todo):,} positions" + (f" ({len(older):,} of them older history)" if older else "")
                  + (f", within {budget:,} RPC calls" if budget is not None else ""))
 
         t0, done = time.time(), set()
@@ -526,30 +589,33 @@ class Scorer:
     def history_todo(self, people, w0, limit):
         """Unpriced positions of these wallets that closed before the window, newest first."""
         rows = list(self._owner_chunks(people, """SELECT token_id, close_ts FROM positions WHERE owner IN ({q})
-                                                  AND minted=1 AND valued=0 AND close_ts < ?
+                                                  AND minted=1 AND IFNULL(launch, 0)=0 AND valued=0 AND close_ts < ?
                                                   ORDER BY close_ts DESC LIMIT ?""", (w0, limit)))
         rows.sort(key=lambda r: -r[1])
         return [r[0] for r in rows[:limit]]
 
     def history_left(self, people, w0):
         return sum(r[0] for r in self._owner_chunks(people, """SELECT COUNT(*) FROM positions WHERE owner IN ({q})
-                                                              AND minted=1 AND valued=0 AND close_ts < ?""", (w0,)))
+                                                              AND minted=1 AND IFNULL(launch, 0)=0 AND valued=0 AND close_ts < ?""", (w0,)))
 
     def candidates(self, now, w0):
         """Wallets to price and rank: MIN_CLOSED closed positions in the window and
         an LP action within ACTIVE_DAYS (older ones are left out entirely). Order:
         labelled and reference wallets, ones that placed in an RH Smart LP Finder
-        pool ranking, then people by activity; bots (from open/close times, no
-        prices needed) last. -> (people, bots)"""
+        pool ranking, then people by distinct trades and pool diversity; bots
+        (from open/close times, no prices needed) last. -> (people, bots)"""
         active_days = float(self.cfg.get("ACTIVE_DAYS") or 0)
         since = now - active_days * 86400 if active_days > 0 else 0
         cands = [r[0] for r in self.con.execute("""
             SELECT owner FROM positions
-            WHERE owner IS NOT NULL AND minted=1 AND close_ts >= ?
+            WHERE owner IS NOT NULL AND minted=1 AND IFNULL(launch, 0)=0 AND close_ts >= ?
               AND owner IN (SELECT addr FROM wallets WHERE last_seen >= ?)
             GROUP BY owner HAVING COUNT(*) >= ?
             ORDER BY owner IN (SELECT addr FROM labels) DESC,
-                     owner IN (SELECT addr FROM slf_ranks WHERE pnl_usd > 0) DESC, COUNT(*) DESC
+                     owner IN (SELECT addr FROM slf_ranks WHERE pnl_usd > 0) DESC,
+                     COUNT(DISTINCT pool || ':' || open_block) DESC,
+                     COUNT(DISTINCT pool) DESC,
+                     COUNT(*) DESC
         """, (w0, since, int(self.cfg["MIN_CLOSED"])))]
         labelled = {r[0] for r in self.con.execute("SELECT addr FROM labels")}
         bots = {w for w, x in self.prescreen(cands, now, w0).items() if x["bot"] and w not in labelled}

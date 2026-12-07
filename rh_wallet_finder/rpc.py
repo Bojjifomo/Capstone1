@@ -116,12 +116,34 @@ class RPC:
         self._pause_until = 0.0
 
     # ---- transport -------------------------------------------------------
+    def _http(self, req):
+        """One POST with a wall-clock cap so a stalled archive RPC can't hang scoring."""
+        timeout = max(1, self.timeout)
+        box = {}
+
+        def work():
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    box["out"] = json.load(resp)
+            except Exception as e:
+                box["err"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        t.join(timeout + 1)
+        if t.is_alive():
+            raise TimeoutError(f"{self.host}: no complete reply in {timeout}s")
+        if "err" in box:
+            raise box["err"]
+        return box["out"]
+
     def _post(self, payload):
         body = json.dumps(payload).encode()
         last = None
         cut = 0
         throttled = False
-        for attempt in range(9):  # 7 tries for broken connections, ~5 min of backing off for rate limits
+        tries = 3 if not self.patient else 9
+        for attempt in range(tries):
             wait = self._pause_until - time.time()
             if wait > 0:
                 time.sleep(wait)
@@ -129,8 +151,7 @@ class RPC:
                 "content-type": "application/json", "user-agent": "rh-wallet-finder/1.0"})
             try:
                 with self._gate:
-                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                        out = json.load(resp)
+                    out = self._http(req)
                 n = len(payload) if isinstance(payload, list) else 1
                 with self._lock:
                     self.calls += n
@@ -158,7 +179,7 @@ class RPC:
                 _meter_hit(self.url, "quota" if _quota(reply) else "error")
                 if e.code in (500, 502, 503, 504):
                     last = f"HTTP {e.code} {reply[:160]}".strip()
-                    if attempt >= 6:
+                    if attempt >= tries - 3:
                         break
                     self._backoff(attempt, False)
                     continue
@@ -180,7 +201,7 @@ class RPC:
                 # dropped / reset connections, TLS hiccups, timeouts, half-sent replies
                 _meter_hit(self.url, "error")
                 last = e
-                if attempt >= 6:
+                if attempt >= (1 if isinstance(e, TimeoutError) else tries - 3):
                     break
                 self._backoff(attempt, False)
         if throttled:

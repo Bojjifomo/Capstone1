@@ -24,10 +24,12 @@ from typing import Callable
 
 ROOT = Path(__file__).resolve().parent.parent
 RH_DIR = ROOT / "rh_wallet_finder"
+ELY_DIR = ROOT / "elysium_wallet_finder"
 MAX_OUTPUT = 30_000
 EVM_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 SELECT_RE = re.compile(r"^\s*(select|with)\b", re.I)
-DOCS = {"overview": ROOT / "TOOLS.md", "rh_wallet_finder": RH_DIR / "README.md"}
+DOCS = {"overview": ROOT / "TOOLS.md", "rh_wallet_finder": RH_DIR / "README.md",
+        "elysium_wallet_finder": ELY_DIR / "README.md"}
 
 
 class ToolError(Exception):
@@ -55,15 +57,23 @@ def _clip(text):
     return text[:MAX_OUTPUT] + f"\n… [cut: {len(text) - MAX_OUTPUT:,} more characters]"
 
 
-def _rh(*argv, stdin=None, timeout=300):
+def _finder(directory, *argv, stdin=None, timeout=300):
     env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "PYTHONUNBUFFERED": "1"}
     try:
-        p = subprocess.run([sys.executable, "finder.py", *argv], cwd=RH_DIR, input=stdin, capture_output=True,
+        p = subprocess.run([sys.executable, "finder.py", *argv], cwd=directory, input=stdin, capture_output=True,
                            text=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as e:
         return _clip(f"[stopped after {timeout}s]\n{e.stdout if isinstance(e.stdout, str) else ''}")
     out = p.stdout + (f"\n[stderr]\n{p.stderr}" if p.stderr.strip() else "")
     return _clip((out.strip() or "(no output)") + (f"\n[exit code {p.returncode}]" if p.returncode else ""))
+
+
+def _rh(*argv, stdin=None, timeout=300):
+    return _finder(RH_DIR, *argv, stdin=stdin, timeout=timeout)
+
+
+def _ely(*argv, stdin=None, timeout=300):
+    return _finder(ELY_DIR, *argv, stdin=stdin, timeout=timeout)
 
 
 def _evm(addr):
@@ -90,13 +100,43 @@ def _select_only(sql):
     return sql
 
 
+def _db_path(chain):
+    if chain == "elysium":
+        return Path(os.environ.get("ELYWF_DB") or ELY_DIR / "data" / "wallets.db")
+    return Path(os.environ.get("RHWF_DB") or RH_DIR / "data" / "wallets.db")
+
+
+def _ro_sql(chain, i):
+    sql = _select_only(i.get("sql"))
+    limit = int(_int(i.get("limit", 200), 1, 1000, "limit"))
+    path = _db_path(chain)
+    if not path.exists():
+        return f"No {chain} database yet: start the Wallet Finder (finder.py) and let it sync first."
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    try:
+        con.execute("PRAGMA query_only=1")
+        cur = con.execute(sql)
+        cols = [d[0] for d in cur.description or []]
+        rows = cur.fetchmany(limit + 1)
+    except sqlite3.Error as e:
+        raise ToolError(f"SQLite: {e}")
+    finally:
+        con.close()
+    out = json.dumps([dict(zip(cols, r)) for r in rows[:limit]], default=str)
+    return _clip(out + ("\n[more rows: raise limit or narrow the query]" if len(rows) > limit else ""))
+
+
 # ── wallet data + analysis ──────────────────────────────────────────────────────────
 
 def rh_status(_):
     return _rh("status")
 
 
-def rh_top(i):
+def rh_db_stats(_):
+    return _rh("db-stats")
+
+
+def _top_argv(i):
     argv = ["top", "--json", "-n", _int(i.get("n", 20), 1, 200, "n")]
     if i.get("kind"):
         argv += ["--kind", i["kind"]]
@@ -104,7 +144,22 @@ def rh_top(i):
         argv.append("--real")
     if i.get("last_24h"):
         argv.append("--1d")
-    return _rh(*argv)
+    if i.get("copyable"):
+        argv.append("--copyable")
+    if i.get("min_size"):
+        argv += ["--min-size", _num(i["min_size"], "min_size")]
+    if i.get("min_win"):
+        argv += ["--min-win", _num(i["min_win"], "min_win")]
+    pool = (i.get("pool") or "").strip()
+    if pool:
+        if not re.fullmatch(r"(0x[0-9a-fA-F]{40,64}|[A-Za-z0-9._-]{1,24})", pool):
+            raise ToolError("pool must be a pool address/id or token symbol")
+        argv += ["--pool", pool]
+    return argv
+
+
+def rh_top(i):
+    return _rh(*_top_argv(i))
 
 
 def rh_wallet(i):
@@ -140,23 +195,121 @@ def rh_compare(i):
 
 
 def rh_sql(i):
-    sql = _select_only(i.get("sql"))
-    limit = int(_int(i.get("limit", 200), 1, 1000, "limit"))
-    path = Path(os.environ.get("RHWF_DB") or RH_DIR / "data" / "wallets.db")  # same override as its config.py
+    return _ro_sql("rh", i)
+
+
+def elysium_status(_):
+    return _ely("status")
+
+
+def elysium_db_stats(_):
+    return _ely("db-stats")
+
+
+def elysium_top(i):
+    return _ely(*_top_argv(i))
+
+
+def elysium_wallet(i):
+    argv = ["check", _evm(i.get("wallet")), "--json", "--positions", _int(i.get("positions", 30), 0, 300, "positions")]
+    if i.get("real"):
+        argv.append("--real")
+    return _ely(*argv)
+
+
+def elysium_early(i):
+    return _ely("early", "--hours", _num(i.get("hours", 24), "hours"), "-n", _int(i.get("n", 30), 1, 200, "n"))
+
+
+def elysium_alerts(i):
+    argv = ["alerts", "--hours", _num(i.get("hours", 6), "hours"), "-n", _int(i.get("n", 10), 1, 50, "n")]
+    if i.get("real"):
+        argv.append("--real")
+    return _ely(*argv)
+
+
+def elysium_sql(i):
+    return _ro_sql("elysium", i)
+
+
+def copy_backtest(i):
+    """0-RPC copy-trade backtest over priced closed positions in wallets.db."""
+    chain = (i.get("chain") or "rh").lower()
+    if chain not in ("rh", "elysium"):
+        raise ToolError("chain must be 'rh' or 'elysium'")
+    wallet = _evm(i.get("wallet"))
+    capital = float(_num(i.get("capital_usd", 1000), "capital_usd"))
+    if capital <= 0:
+        raise ToolError("capital_usd must be > 0")
+    slip_pct = float(_num(i.get("slippage_pct", 1.0), "slippage_pct"))
+    days = int(_int(i.get("days", 30), 1, 365, "days"))
+    path = _db_path(chain)
     if not path.exists():
-        return "No database yet: start the Wallet Finder (finder.py) and let it sync first."
+        return f"No {chain} database yet: start the Wallet Finder first."
+    import time
+    since = time.time() - days * 86400
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     try:
         con.execute("PRAGMA query_only=1")
-        cur = con.execute(sql)
-        cols = [d[0] for d in cur.description or []]
-        rows = cur.fetchmany(limit + 1)
-    except sqlite3.Error as e:
-        raise ToolError(f"SQLite: {e}")
+        rows = con.execute(
+            """SELECT pool, open_block, open_ts, close_ts, dep_usd, fee_usd, pnl_usd, cost_usd, tok_out_usd
+               FROM positions
+               WHERE owner = ? AND valued = 1 AND IFNULL(launch, 0) = 0
+                 AND close_ts IS NOT NULL AND close_ts >= ? AND dep_usd > 0
+               ORDER BY close_ts ASC""",
+            (wallet, since),
+        ).fetchall()
     finally:
         con.close()
-    out = json.dumps([dict(zip(cols, r)) for r in rows[:limit]], default=str)
-    return _clip(out + (f"\n[more rows: raise limit or narrow the query]" if len(rows) > limit else ""))
+    if not rows:
+        return json.dumps({"chain": chain, "wallet": wallet, "days": days, "trades": 0,
+                           "note": "No priced closed positions in this window."})
+    # Group legs opened in the same (pool, open_block) as one trade
+    trades = {}
+    for pool, ob, ots, cts, dep, fee, pnl, cost, tok_out in rows:
+        t = trades.setdefault((pool, ob), {"open_ts": ots, "close_ts": cts, "dep": 0.0, "fee": 0.0,
+                                           "pnl": 0.0, "cost": 0.0, "tok_out": 0.0, "legs": 0})
+        t["close_ts"] = max(t["close_ts"], cts)
+        t["dep"] += dep or 0.0
+        t["fee"] += fee or 0.0
+        t["pnl"] += pnl or 0.0
+        t["cost"] += cost or 0.0
+        t["tok_out"] += tok_out or 0.0
+        t["legs"] += 1
+    ordered = sorted(trades.values(), key=lambda x: x["close_ts"])
+    cum = peak = max_dd = total_fees = 0.0
+    wins = losses = 0
+    for t in ordered:
+        scale = capital / t["dep"]
+        extra_slip = t["tok_out"] * (slip_pct / 100.0)
+        sim_pnl = (t["pnl"] - extra_slip) * scale
+        total_fees += t["fee"] * scale
+        cum += sim_pnl
+        if cum > peak:
+            peak = cum
+        elif peak - cum > max_dd:
+            max_dd = peak - cum
+        if sim_pnl > 0.0005 * capital:
+            wins += 1
+        elif sim_pnl < -0.0005 * capital:
+            losses += 1
+    decided = wins + losses
+    return json.dumps({
+        "chain": chain,
+        "wallet": wallet,
+        "days": days,
+        "capital_per_trade_usd": capital,
+        "slippage_pct": slip_pct,
+        "trades": len(ordered),
+        "positions": len(rows),
+        "sim_net_pnl_usd": round(cum, 2),
+        "sim_roi_pct": round(cum / capital * 100.0, 2),
+        "sim_fees_usd": round(total_fees, 2),
+        "sim_max_dd_pct": round(-max_dd / capital * 100.0, 2),
+        "win_rate_pct": round(wins / decided * 100.0, 1) if decided else None,
+        "wins": wins,
+        "losses": losses,
+    }, indent=2)
 
 
 def rh_sync(i):
@@ -253,6 +406,8 @@ def all_tools():
         Tool("rh_status", "Wallet Finder state as JSON: wallets discovered/scored, multiday vs degen counts, "
              "synced_at / scored_at (unix), price queue, rpc_today vs rpc_cap, whether RPC, LP Agent key and "
              "the web publish link are set, Smart LP Finder link, last publish.", {}, rh_status),
+        Tool("rh_db_stats", "Robinhood wallets.db health: size, table row counts, pricing breakdown (v_state/valued), "
+             "cached eth_prices buckets, launch count, and indexes.", {}, rh_db_stats),
         Tool("rh_top", "Top Uniswap V4 LP wallets on Robinhood Chain as JSON rows, ranked by score (0-100) within "
              "their class. Key fields: addr, score, verdict, kind, net (realized PnL 30d USD), roi, win, dd (max "
              "drawdown %), trades, duration (median hold, seconds), copy, style, worth (net worth), roi_nw, "
@@ -260,7 +415,11 @@ def all_tools():
              {"kind": {"type": "string", "enum": ["multiday", "degen"],
                        "description": "one player class; leave out for both mixed"},
               "n": N, "real": {**B, "description": "Real PnL: minus the cost of selling the returned tokens"},
-              "last_24h": {**B, "description": "only positions closed in the last 24 hours"}}, rh_top),
+              "last_24h": {**B, "description": "only positions closed in the last 24 hours"},
+              "copyable": {**B, "description": "only human-pace copyable wallets (✓)"},
+              "min_size": {"type": "number", "description": "min median trade size, USD"},
+              "min_win": {"type": "number", "description": "min win rate %"},
+              "pool": {"type": "string", "description": "filter to wallets active in this pool id or token symbol"}}, rh_top),
         Tool("rh_wallet", "One wallet from the database: metrics, label/notes, Smart LP Finder placings, latest "
              "positions (pair, range, deposit/withdraw/fee/now USD, PnL). No external calls.",
              {"wallet": WALLET, "positions": N, "real": B}, rh_wallet, required=["wallet"]),
@@ -282,9 +441,9 @@ def all_tools():
         Tool("rh_sql", "Read-only SELECT on the Wallet Finder SQLite DB, for questions the other tools don't "
              "answer. Tables: wallets(addr, score, data JSON, eth_bal, usd_bal, first_seen, last_seen), "
              "positions(token_id, owner, pool, tl, tu, open_ts, close_ts, dep_usd, wd_usd, fee_usd, now_usd, "
-             "pnl_usd, …), events, transfers, pools(id, c0, c1, fee), tokens(addr, symbol), labels(addr, label, "
-             "notes, starred, source, ref), slf_ranks(addr, pool, rank, total, pnl_usd, pnl_pct, deposited_usd, "
-             "positions, computed_at), meta(k, v). Times are unix seconds.",
+             "pnl_usd, …), events, transfers, pools(id, c0, c1, fee), tokens(addr, symbol), eth_prices(bucket, price_usd), "
+             "labels(addr, label, notes, starred, source, ref), slf_ranks(addr, pool, rank, total, pnl_usd, pnl_pct, "
+             "deposited_usd, positions, computed_at), meta(k, v). Times are unix seconds.",
              {"sql": {"type": "string"}, "limit": N}, rh_sql, required=["sql"]),
         Tool("rh_sync", "Load more chain history (eth_getLogs) for a few segments. Spends RPC quota; the app's "
              "background worker normally does this on its own.", {"segments": N}, rh_sync, risk="write"),
@@ -292,6 +451,29 @@ def all_tools():
              {}, rh_score, risk="write"),
         Tool("rh_import", "Star wallets into the Watchlist: one per line, text after the address becomes the label.",
              {"text": {"type": "string"}}, rh_import, risk="write", required=["text"]),
+
+        Tool("elysium_status", "Elysium Wallet Finder state as JSON: wallets, positions, HYPE price, price queue, RPC usage.",
+             {}, elysium_status),
+        Tool("elysium_db_stats", "Elysium wallets.db health: size, table row counts, pricing breakdown, cached eth_prices buckets, launch count, and indexes.",
+             {}, elysium_db_stats),
+        Tool("elysium_top", "Top LP wallets on Elysium Chain (Uniswap v4 + v3) as JSON rows.",
+             {"kind": {"type": "string", "enum": ["multiday", "degen"]}, "n": N, "real": B, "last_24h": B,
+              "copyable": B, "min_size": {"type": "number"}, "min_win": {"type": "number"},
+              "pool": {"type": "string"}}, elysium_top),
+        Tool("elysium_wallet", "One wallet from the Elysium wallets.db: metrics, label, latest positions.",
+             {"wallet": WALLET, "positions": N, "real": B}, elysium_wallet, required=["wallet"]),
+        Tool("elysium_early", "Wallets that LP'd an ElysiumPad launch pool inside the early window, as JSON.",
+             {"hours": {"type": "number"}, "n": N}, elysium_early),
+        Tool("elysium_alerts", "Elysium JSON brief: HYPE price, recent early LPs, top of each board.",
+             {"hours": {"type": "number"}, "n": N, "real": B}, elysium_alerts),
+        Tool("elysium_sql", "Read-only SELECT on the Elysium Wallet Finder SQLite DB.",
+             {"sql": {"type": "string"}, "limit": N}, elysium_sql, required=["sql"]),
+
+        Tool("copy_backtest", "0-RPC copy-trade backtest over priced closed positions in wallets.db (rh or elysium): "
+             "simulates copying a wallet with fixed capital per trade + slippage.",
+             {"chain": {"type": "string", "enum": ["rh", "elysium"]}, "wallet": WALLET,
+              "capital_usd": {"type": "number"}, "slippage_pct": {"type": "number"}, "days": N},
+             copy_backtest, required=["wallet"]),
 
         Tool("rh_pools", "Pools on Robinhood Chain (every DEX GeckoTerminal lists) that pay LPs the most fee per $ "
              "of liquidity right now, as JSON. Fee tier read on chain (V4 dynamic-fee pools: median fee of the last "

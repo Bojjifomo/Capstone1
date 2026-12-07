@@ -38,7 +38,7 @@ def _meter_hit(url, outcome="ok", n=1):
         except Exception:
             pass
     if _meter:
-        _meter(os.environ.get("RPC_METER_BOT") or 'rh_wallet_finder', url, outcome, n)
+        _meter(os.environ.get("RPC_METER_BOT") or 'elysium_wallet_finder', url, outcome, n)
 
 
 class RPCError(Exception):
